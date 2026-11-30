@@ -459,6 +459,8 @@ def test_up_says_the_image_user_and_workdir_it_overrides(fake, capsys):
         ["root", ""],
         ["0:0", ""],
         ["root:root", "/"],  # `/` is what a container starts in with no WORKDIR
+        ["root:", "//"],  # an empty group is the user's own; `//` is `/`
+        ["0:", ""],
         None,  # the inspect fails: nothing to say, and the create goes ahead
     ],
 )
@@ -468,10 +470,18 @@ def test_up_says_nothing_when_the_image_asks_for_what_the_box_does(fake, capsys,
     assert "ℹ" not in capsys.readouterr().out
 
 
-def test_up_says_nothing_of_a_workdir_that_is_the_checkout(fake, capsys):
-    fake["state"]["image_user_workdir"] = ["", str(fake["main"])]
+@pytest.mark.parametrize("tail", ["", "/", "//", "/."])
+def test_up_says_nothing_of_a_workdir_that_is_the_checkout(fake, capsys, tail):
+    fake["state"]["image_user_workdir"] = ["", f"{fake['main']}{tail}"]
     assert box.main("up") == 0
     assert "ℹ" not in capsys.readouterr().out
+
+
+def test_up_names_a_root_user_with_another_group(fake, capsys):
+    # The box runs as gid 0 too, so an image asking for root with group 1000 doesn't get it.
+    fake["state"]["image_user_workdir"] = ["root:1000", ""]
+    assert box.main("up") == 0
+    assert "USER root:1000" in capsys.readouterr().out
 
 
 def test_up_names_only_what_the_image_set(fake, capsys):

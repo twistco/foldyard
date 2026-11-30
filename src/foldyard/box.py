@@ -803,8 +803,21 @@ def _packaged(img: dict) -> bool:
 
 # The image's USER and WORKDIR, each JSON-quoted so neither can split the other.
 _USER_WORKDIR = "[{{json .Config.User}},{{json .Config.WorkingDir}}]"
-# A USER that is the root the box runs as anyway: nothing of the image's is dropped.
-_ROOT_USERS = frozenset({"", "0", "root", "0:0", "root:root", "root:0", "0:root"})
+# A USER's name or group that is the root the box runs as anyway (an empty group is the user's own).
+_ROOT = frozenset({"", "0", "root"})
+
+
+def _is_root(user: str) -> bool:
+    """Whether a USER (``name``, ``uid``, ``name:group``) asks for root and group root."""
+    name, _, group = user.strip().partition(":")
+    return name in _ROOT and group in _ROOT
+
+
+def _same_dir(workdir: str, checkout: str) -> bool:
+    """Whether a WORKDIR is where the box starts anyway: unset, ``/``, or the checkout, however
+    spelt (``<checkout>/``, ``//``)."""
+    spelt = "/" + os.path.normpath(workdir).lstrip("/") if workdir else "/"
+    return spelt in ("/", checkout)
 
 
 def _image_user_workdir(engine: str, img: str, env: dict) -> tuple[str, str]:
@@ -836,9 +849,9 @@ def _say_image_overrides(user: str, workdir: str, checkout: str, *, packaged: bo
     if packaged:
         return
     dropped = []
-    if user.strip() not in _ROOT_USERS:
+    if not _is_root(user):
         dropped.append(f"USER {printable(user)}")
-    if workdir not in ("", "/", checkout):
+    if not _same_dir(workdir, checkout):
         dropped.append(f"WORKDIR {printable(workdir)}")
     if not dropped:
         return
