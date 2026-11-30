@@ -42,6 +42,9 @@ from . import (
 )
 from .term import printable
 
+# The personal, gitignored overlay every checkout reads over foldyard.toml.
+LOCAL_TOML = "foldyard.local.toml"
+
 
 def _err(*a: object) -> None:
     print(*a, file=sys.stderr, flush=True)
@@ -1498,9 +1501,10 @@ def add(
     _claim_ports(name)
     worktree_published.publish(main)  # with the ports it was just given
 
-    # Both before the adoption: they bring the config that is adopted.
+    # All before the adoption: they bring the config that is adopted.
     _private_copy(main, wt_dir)  # a private setup's untracked files, from main's adopted copy
-    _init_in_yard(main, wt_dir)  # the project's own script, which may copy foldyard.local.toml
+    _local_copy(main, wt_dir)  # main's adopted foldyard.local.toml, before the script copies it
+    _init_in_yard(main, wt_dir)  # the project's own script, for its other gitignored files
 
     # Its first adoption also mirrors main's keyless posture in (configpin.adopt), here or later.
     adopted = _adopt_config(name)
@@ -1667,6 +1671,7 @@ def _register_existing(
             )
     else:
         _private_copy(main, wt_dir)
+    _local_copy(main, wt_dir)  # a box-made worktree never ran the project's init script
     print(f"✓ worktree '{name}' registered.  Bring its stack up:  WORKTREE={name} fy up")
     _say_unmasked(main, name, fresh=False)
     if box_up:
@@ -1701,7 +1706,43 @@ def init_config(name: str) -> int:
         _err(f"✗ no worktree at {wt_dir} — `fy worktree add {name}` first")
         return 1
     _private_copy(main, wt_dir)
+    _local_copy(main, wt_dir)
     return _init_in_yard(main, wt_dir)
+
+
+def _local_copy(main: Path, wt_dir: Path) -> None:
+    """Give ``wt_dir`` main's ADOPTED ``foldyard.local.toml`` when it has none of its own.
+
+    The file is personal and gitignored, so git never brings it along, and a project's init
+    script was the only thing that copied it: a worktree a box made, or one registered later,
+    never ran that, and came up without the developer's ``keyless`` (refused, since there's no
+    in-box login). foldyard owns the file, so it copies it, for every project.
+
+    Main's ADOPTED copy, never main's tree (which the box can write): what your computer already
+    runs for main, so the worktree's first adoption takes it without a prompt. Only where the
+    worktree has none (a link counts as one), so an edit made for this worktree stays; a box
+    creating one between the look and the write gets it replaced by main's reviewed bytes.
+    Written from your computer through :mod:`mountwrite`, rooted at the worktrees root, so
+    neither the file nor the worktree's own directory can be a link that sends the write
+    elsewhere — the same path a private setup's copy takes (ADR-0037). Non-fatal, like the init
+    script: a worktree already made must not be stranded by its config copy."""
+    from . import configpin, mountwrite
+
+    selected = configpin.current_dir(config.Config(repo_root=main, worktree="", toml={}))
+    if selected is None:
+        return  # nothing reviewed to copy; main's own adoption comes first
+    data = configpin._read_files(selected).get(LOCAL_TOML)
+    if data is None:
+        return
+    wt_root, rel = wt_dir.parent, Path(wt_dir.name)
+    try:
+        if LOCAL_TOML in mountwrite.listdir(wt_root, rel):
+            return
+        mountwrite.write(wt_root, rel / LOCAL_TOML, data, mode=0o600)
+    except (OSError, ValueError) as e:
+        _err(f"⚠ couldn't copy main's {LOCAL_TOML} into {printable(str(wt_dir))}: {e}")
+        return
+    print(f"▶ copied main's adopted {LOCAL_TOML} (your personal settings) into the worktree")
 
 
 def _private_copy(main: Path, wt_dir: Path) -> None:

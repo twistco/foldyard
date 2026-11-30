@@ -67,9 +67,11 @@ worktree, while identity stays project-shared under the one supervisor (ADR-0006
   listener.
 - Each worktree's mode file is validated against *its* registry (a branch may declare a different
   plugin set); unknown axes in a stored mode degrade gracefully rather than raise.
-- A fresh worktree defaults every axis to rung 0 (zero-secret). `fy worktree add` seeds only the
+- A fresh worktree defaults every axis to rung 0 (zero-secret). Its first adoption seeds only the
   keyless agent axes (`claude`/`codex`) from main's actual values — never the credentialed cloud
-  axes — so an agent box works immediately without ever escalating beyond what main already ran.
+  axes — so an agent box works immediately without ever escalating beyond what main already ran. A
+  later adoption seeds an agent only when it is the one that first gives it a `keyless` (ADR-0037,
+  amended 2026-11-30).
 - The credential surface did not multiply: still one supervisor, one lock, one TTL loop, one
   terminal (the N-supervisors design was rejected precisely because it spreads the
   credential-holding machinery thin — per-worktree-proxy.md).

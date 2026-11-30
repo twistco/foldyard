@@ -230,10 +230,12 @@ def dummy_box_args(taxonomy: dict, kind: str) -> list[str]:
 # the agents themselves write it to. Read in the box, of the box's own files.
 
 
-def no_keyless_block(table: str) -> str:
+def no_keyless_block(table: str, worktree: str = "") -> str:
     """The refusal for a declared ``[claude]``/``[codex]`` with no ``keyless``: why, and the one
     line that fixes it, in the personal file — which credential you pay for is yours, and a
-    ``keyless`` in the shared file prompts every colleague for one they may not have."""
+    ``keyless`` in the shared file prompts every colleague for one they may not have. In a
+    ``worktree``, main's file usually says it already and the worktree's copy is what's missing,
+    so it also says how to bring that along. The name is printed inert: a box can make one."""
     kinds = {
         "claude": (
             ('"oauth"', "a token from `claude setup-token` on your computer"),
@@ -245,13 +247,23 @@ def no_keyless_block(table: str) -> str:
         ),
     }[table]
     choices = "".join(f"\n      keyless = {k:<11}# {why}" for k, why in kinds)
-    return (
+    text = (
         f"✗ [{table}] has no `keyless`: foldyard no longer supports logging in inside the box,\n"
         "    where the login is a real credential every box of the project can read (ADR-0008).\n"
         "    Choose how your computer supplies it, in foldyard.local.toml (personal, gitignored):\n"
         f"      [{table}]{choices}\n"
         "    (one of them), then retry; you'll be asked to adopt the change."
     )
+    if worktree:
+        from .term import printable  # lazy: this module stays stdlib-only at import
+
+        name = printable(shlex.quote(worktree))
+        text += (
+            "\n    In a worktree: if main's foldyard.local.toml says it already, this worktree"
+            "\n    has no copy of it. `fy worktree init "
+            f"{name}` on your computer copies main's adopted one."
+        )
+    return text
 
 
 def claude_stored_login(config_dir: Path, state: Path | None = None) -> list[str]:
@@ -679,12 +691,22 @@ def ensure_cred(
 # ── the worktree's keyless posture, seeded from main ───────────────────────────────────────────
 
 
-def seed_posture(wt_cfg: Config) -> dict[str, str]:
+def _keyless_axes(config) -> tuple[tuple[str, str], ...]:
+    """Each agent axis with its ``keyless`` kind in the bound config (``""`` when it has none)."""
+    return (("claude", config.claude_keyless()), ("codex", config.codex_keyless()))
+
+
+def seed_posture(wt_cfg: Config, before: Config | None = None) -> dict[str, str]:
     """Mirror the main checkout's KEYLESS AI-assistant posture (the ``claude``/``codex`` axes) into
     a worktree's posture file, so its keyless box comes up injectable. Called by
-    :func:`foldyard.configpin.adopt` at the worktree's FIRST adoption — wherever that happens
+    :func:`foldyard.configpin.adopt` at every adoption of a worktree — wherever that happens
     (``fy worktree add``, the launch gate, ``fy config adopt``, the TUI) — with ``wt_cfg`` being
-    what was just adopted. Returns the axes it set (``{}`` for none).
+    what was just adopted and ``before`` what it replaces (``None`` at the FIRST adoption). Only
+    the axes this adoption first gives a ``keyless`` are considered: all of them at a first
+    adoption, and later the one a newly copied ``foldyard.local.toml`` brings — a worktree adopted
+    before it had main's personal file would otherwise keep ``claude`` off for good. An adoption
+    that changes something else never seeds: main turning an axis on afterwards is not this
+    worktree's choice. Returns the axes it set (``{}`` for none).
 
     Why this is needed: posture is per-worktree and a fresh worktree has no ``dev-mode.json``, so
     every axis reads its rung-0 default (off). With ``claude``/``codex`` off, the worktree's own
@@ -715,9 +737,12 @@ def seed_posture(wt_cfg: Config) -> dict[str, str]:
     if not name:
         return {}
     try:
+        had: set[str] = set()
+        if before is not None:
+            with config.using(before):
+                had = {axis for axis, on in _keyless_axes(config) if on}
         with config.using(wt_cfg):
-            configured = (("claude", config.claude_keyless()), ("codex", config.codex_keyless()))
-            keyless_axes = [axis for axis, on in configured if on]
+            keyless_axes = [axis for axis, on in _keyless_axes(config) if on and axis not in had]
             if not keyless_axes:
                 return {}
             try:

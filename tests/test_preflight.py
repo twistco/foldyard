@@ -375,6 +375,14 @@ def test_an_agent_table_without_keyless_is_refused(monkeypatch, table):
     assert f"[{table}] has no `keyless`" in block and "foldyard.local.toml" in block
 
 
+def test_the_refusal_in_a_worktree_names_it(monkeypatch):
+    _wire(monkeypatch)
+    monkeypatch.setattr(preflight.config, "claude_enabled", lambda: True)
+    monkeypatch.setattr(preflight.config, "active_worktree", lambda: "feat")
+    [block] = preflight.agent_issues()
+    assert "fy worktree init feat" in block
+
+
 @pytest.mark.parametrize(("table", "kind"), [("claude", "oauth"), ("codex", "chatgpt")])
 def test_an_agent_table_with_keyless_or_absent_is_fine(monkeypatch, table, kind):
     _wire(monkeypatch, **{f"{table}_keyless": kind})

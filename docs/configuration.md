@@ -149,11 +149,13 @@ min_foldyard_version = "0.2.0"
   foldyard skill from your computer, and each agent's system prompt gets a note saying the files are
   private. See [private-config.md](./private-config.md). Default: `false`.
 - **`worktree_init`** — a script `fy worktree add` runs for each new worktree, to copy gitignored
-  local config (env files, editor settings) across. It runs in a throwaway container in the VM from
-  the box image, never on your computer, as `sh <script> --source <main-repo>` with the new worktree
-  as the working directory. The path is relative to the repo root and must stay inside the repo. If
-  the box image isn't built yet it is skipped with the command to run later
-  (`fy worktree init <name>`). Default: none. Env: `FOLDYARD_WORKTREE_INIT`.
+  local config (env files, editor settings) across. `foldyard.local.toml` needn't be among them:
+  foldyard writes main's adopted copy into every worktree that has none, before the script runs. It
+  runs in a throwaway container in the VM from the box image, never on your computer, as
+  `sh <script> --source <main-repo>` with the new worktree as the working directory. The path is
+  relative to the repo root and must stay inside the repo. If the box image isn't built yet it is
+  skipped with the command to run later (`fy worktree init <name>`). Default: none. Env:
+  `FOLDYARD_WORKTREE_INIT`.
 - **`dev_vm_dir`** — *transitional*: where generated assets and the `.dev-mode.json` mirror land,
   relative to the repo root. Default: `"."`. Env: `FOLDYARD_DEV_VM_DIR`.
 - **`min_foldyard_version`** — a **floor**, not a pin: `fy` refuses to run in this checkout below
