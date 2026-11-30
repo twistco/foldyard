@@ -1099,6 +1099,24 @@ warmup = [{ dir = "web", run = "pnpm install --frozen-lockfile" }]
   `<prefix>-devbox:latest`; `target` picks a multi-stage stage. The image needs an engine client and
   git; foldyard adds its own pieces (socket, CLI, proxy CA) at box-up.
 
+  The box doesn't use the image's `USER` or `WORKDIR`, and `fy box up` says so when it creates a box
+  from an image that sets them:
+
+  - **It runs as root.** The engine is rootless, so root in the box is the VM's user, not root on
+    your computer, and it's the user that can write your checkout. An image's own user, such as
+    `dev` with uid 1000, would map to another uid in the VM and couldn't. `fy shell`, `fy claude`
+    and the agents run as root too.
+  - **It starts in the checkout, at the path it has on your computer.** The checkout is at that path
+    on your computer, in the VM and in the box, and several things rely on it: a worktree's `.git`
+    file names its main by absolute path, a container started from the box (`fy up`, a compose bind
+    mount) is given paths the VM must find, and `fy transcripts` files Claude's sessions under the
+    folder named after that path, so `claude --resume` on your computer finds them.
+
+  So the box can see your checkout's path, and with it your user name and where you keep your code.
+  The path gives it no way in: the VM mounts only the checkout, its worktrees and foldyard's own
+  to-box and from-box. If the path matters to you, keep the checkout somewhere that says nothing
+  about you.
+
 - **`packages`** — system packages for the box, baked into a cached image layer on top of `image`
   (tagged `<tag>-packages`). It is built once and reused, so a recreated box doesn't reinstall them
   through the egress wall, and it is rebuilt when the list changes, when the base image is rebuilt,
