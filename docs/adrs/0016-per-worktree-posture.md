@@ -2,6 +2,9 @@
 
 - **Status:** Accepted (2026-06-30) — implemented (PR #25; per-project port bands 2026-07-05,
   heartbeat/log split 2026-07-06 `6c9b74ea`)
+- **Amended 2026-11-30:** the keyless seed runs at the adoption that first gives an agent a
+  `keyless`, not only at a worktree's first adoption, so a worktree adopted before it had main's
+  `foldyard.local.toml` is seeded when the file arrives (ADR-0037, amended 2026-11-30).
 - **Sources:** docs/history/per-consumer-registry-plan.md, docs/history/per-worktree-proxy.md,
   `src/foldyard/config.py`, `src/foldyard/devmode.py`
 

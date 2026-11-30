@@ -938,10 +938,12 @@ def adopt(cfg: config.Config, *, reviewed: str | None = None, baseline: str | No
     the generation, so it can't be inherited from the copy this one replaces. An interrupted adopt
     leaves an orphan staging dir and the PREVIOUS generation still selected, never a mixture.
 
-    A worktree's FIRST adoption (no pin before this one) then seeds its keyless posture from main
-    (:func:`_after_first_adoption`). Here rather than in each caller because every first adoption
-    comes through here — ``add``, the launch gate's prompt, ``fy config adopt``, the TUI — and a
-    door that forgot to seed left a box with ``claude``/``codex`` off."""
+    A worktree's adoption then seeds its keyless posture from main for each agent it first gives
+    a ``keyless`` — all of them at its FIRST adoption (no pin before this one), and later the one a
+    newly copied ``foldyard.local.toml`` brings (:func:`_after_adoption`). Here rather than in each
+    caller because every adoption comes through here — ``add``, the launch gate's prompt, ``fy
+    config adopt``, the TUI — and a door that forgot to seed left a box with ``claude``/``codex``
+    off."""
     _require_host()
     drift = inspect(cfg)
     if not cfg.worktree:  # its worktrees root, as the tree about to be adopted declares it
@@ -1005,8 +1007,10 @@ def adopt(cfg: config.Config, *, reviewed: str | None = None, baseline: str | No
         + b"\n",
     )
     _prune_generations(gens, keep=gen)
-    if not drift.pinned_exists:
-        _after_first_adoption(dataclasses.replace(cfg, toml=merged_toml(drift.tree)))
+    before = (
+        dataclasses.replace(cfg, toml=merged_toml(drift.pinned)) if drift.pinned_exists else None
+    )
+    _after_adoption(dataclasses.replace(cfg, toml=merged_toml(drift.tree)), before)
     return inspect(cfg)
 
 
@@ -1047,15 +1051,16 @@ def _remove(pin: Path) -> None:
     shutil.rmtree(pin)
 
 
-def _after_first_adoption(adopted: config.Config) -> None:
-    """What a checkout's first adoption sets going, with ``adopted`` its just-adopted config: for a
-    worktree, its keyless posture mirrored from main (:func:`foldyard.keyless.seed_posture`, which
-    skips main and never raises). In this process, before the gate's re-run: the seed writes the
-    posture FILE, which the re-run ``fy box up`` and the supervisor read fresh. Lazy: keyless
+def _after_adoption(adopted: config.Config, before: config.Config | None) -> None:
+    """What an adoption sets going, with ``adopted`` the just-adopted config and ``before`` the one
+    it replaces (``None`` at a first adoption): for a worktree, main's keyless posture mirrored in
+    for each agent this adoption first gives a ``keyless`` (:func:`foldyard.keyless.seed_posture`,
+    which skips main and never raises). In this process, before the gate's re-run: the seed writes
+    the posture FILE, which the re-run ``fy box up`` and the supervisor read fresh. Lazy: keyless
     reaches devmode, which imports this module."""
     from . import keyless
 
-    keyless.seed_posture(adopted)
+    keyless.seed_posture(adopted, before=before)
 
 
 def revert(cfg: config.Config) -> list[str]:

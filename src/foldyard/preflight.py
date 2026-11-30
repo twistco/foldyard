@@ -51,7 +51,7 @@ def agent_issues() -> list[str]:
         ("codex", config.codex_enabled(), config.codex_keyless()),
     ):
         if enabled and not kind:
-            out.append(keyless.no_keyless_block(table))
+            out.append(keyless.no_keyless_here(table))
     return out
 
 

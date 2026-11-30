@@ -84,3 +84,39 @@ one, so no filter driver runs.
   review there.
 - The exclude list is per clone and isn't pushed, as before: a fresh clone needs `fy init --private`
   again.
+
+## Amendment (2026-11-30): every worktree gets main's `foldyard.local.toml`
+
+**Context.** `foldyard.local.toml` is personal and gitignored, so git never brings it into a
+worktree. Outside a private setup, only the project's `worktree_init` script copied it, and only at
+`fy worktree add` on your computer. A worktree a box made, or one registered later, never ran that
+script. Once the in-box login went (ADR-0008, amended 2026-11-18), such a worktree's `[claude]` had
+no `keyless` and its box was refused, while main's own file already said `keyless = "oauth"`.
+
+**Decision.**
+
+1. Your computer writes main's ADOPTED `foldyard.local.toml` into a worktree that has none: at
+   `fy worktree add`, when an existing worktree is registered, and at `fy worktree init <name>`. It
+   is the same write as this ADR's private copy: main's adopted bytes, never main's working tree,
+   through `mountwrite`, rooted at the worktrees root. It happens for every project, since foldyard
+   owns the file, so no project's script has to remember it. A copy the worktree already has (a link
+   counts) is kept, so an edit made for one worktree stays. The copy is made before `worktree_init`
+   runs, so a script that also copies the file finds it there and skips it.
+2. Because it is byte-for-byte what main runs, the worktree's first adoption takes it without a
+   prompt, as for any worktree identical to main.
+3. The keyless seed (ADR-0016) runs at the adoption that first gives an agent a `keyless`, not only
+   at the first adoption. A worktree adopted before it had main's file seeds when the file arrives.
+   An adoption that changes something else still seeds nothing.
+4. The refusal for a `[claude]`/`[codex]` without `keyless`, in a worktree, names
+   `fy worktree init <name>`.
+
+**Why the copy isn't a way in.** The box can't trigger it: it runs only inside verbs you run on your
+computer. The box can't choose the bytes, which come from your computer's adopted copy. It can only
+shape where they land, and `mountwrite` neither follows a link it planted nor writes through a
+worktree directory it swapped for one. What it writes, the box could already read in main's
+checkout. An edit to the copy afterwards is a diff at adoption, like any other.
+
+**Rejected: a worktree with no file of its own falls back to main's.** It would remove the copy, but
+the setting the worktree runs would then be in no file you can open in that worktree, and changing
+it for one worktree would mean creating the file that switches the fallback off. A copy is visible
+and editable before the box starts.
