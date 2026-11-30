@@ -173,6 +173,9 @@ def fake(tmp_path, monkeypatch, guest_here):
         # tools step or an agent added one); the drift check must never ask it.
         "box_locales": [],
         "image_probe_rc": 0,  # the `run --rm <image>` probe's exit status
+        # The image's own USER and WORKDIR, which the box overrides and says so (#240); None →
+        # the inspect fails.
+        "image_user_workdir": ["", ""],
     }
 
     envs: list[dict | None] = []
@@ -200,6 +203,9 @@ def fake(tmp_path, monkeypatch, guest_here):
             ]
             env_list = [f"{k}={v}" for k, v in state["box_config_env"].items()]
             return _Proc(0, f"{json.dumps(env_list)}\nsha256:boximg\n{json.dumps(mounts)}\n")
+        if cmd[1:3] == ["image", "inspect"] and box._USER_WORKDIR in cmd:
+            said = state["image_user_workdir"]
+            return _Proc(1, "", "no such image") if said is None else _Proc(0, json.dumps(said))
         if cmd[1:3] == ["image", "inspect"] and "{{json .Config.Env}}" in cmd:
             return _Proc(0, json.dumps([f"{k}={v}" for k, v in state["box_image_env"].items()]))
         if cmd[1] == "exec" and "locale -a" in cmd[-1]:
@@ -426,6 +432,78 @@ def test_up_assembles_run(fake):
     assert "--label" in run and "gcp.serviceAccount=box@p.iam.gserviceaccount.com" in run
     # clean DOCKER_CONFIG (default on) — sidesteps the editor-attach credsStore helper
     assert "DOCKER_CONFIG=/home/vscode/.docker-fy" in run
+
+
+# ── the image's USER and WORKDIR, which the box overrides (#240) ──────────────────────────────
+
+
+def test_up_says_the_image_user_and_workdir_it_overrides(fake, capsys):
+    fake["state"]["image_user_workdir"] = ["dev", "/workspace"]
+    assert box.main("up") == 0
+    out = capsys.readouterr().out
+    note = [line for line in out.splitlines() if line.startswith("ℹ")]
+    assert len(note) == 1
+    assert "USER dev" in note[0] and "WORKDIR /workspace" in note[0]
+    assert str(fake["main"]) in note[0]
+    assert "`fy docs configuration`" in out
+    # …and the create still runs as root, in the checkout: the note reports, it changes nothing.
+    run = _find(fake["calls"], has=["run", "-d", "sleep"])[0]
+    assert run[run.index("--user") + 1] == "0"
+    assert run[run.index("-w") + 1] == str(fake["main"])
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        ["", ""],  # an image that sets neither
+        ["root", ""],
+        ["0:0", ""],
+        ["root:root", "/"],  # `/` is what a container starts in with no WORKDIR
+        None,  # the inspect fails: nothing to say, and the create goes ahead
+    ],
+)
+def test_up_says_nothing_when_the_image_asks_for_what_the_box_does(fake, capsys, said):
+    fake["state"]["image_user_workdir"] = said
+    assert box.main("up") == 0
+    assert "ℹ" not in capsys.readouterr().out
+
+
+def test_up_says_nothing_of_a_workdir_that_is_the_checkout(fake, capsys):
+    fake["state"]["image_user_workdir"] = ["", str(fake["main"])]
+    assert box.main("up") == 0
+    assert "ℹ" not in capsys.readouterr().out
+
+
+def test_up_names_only_what_the_image_set(fake, capsys):
+    fake["state"]["image_user_workdir"] = ["1000:1000", ""]
+    assert box.main("up") == 0
+    note = [line for line in capsys.readouterr().out.splitlines() if line.startswith("ℹ")]
+    assert len(note) == 1 and "USER 1000:1000" in note[0] and "WORKDIR" not in note[0]
+
+
+def test_up_says_nothing_on_a_box_already_up(fake, capsys):
+    fake["state"]["image_user_workdir"] = ["dev", "/workspace"]
+    fake["state"]["running"] = True
+    assert box.main("up") == 0
+    assert "ℹ" not in capsys.readouterr().out
+
+
+def test_the_image_user_and_workdir_reach_you_inert(capsys):
+    # The image is built from a Dockerfile the box can write, so its USER and WORKDIR are its own.
+    hostile = "\x1b]52;c;ZXZpbA==\x07\x9b2K‮[@click=app.screenshot('x','/p')]"
+    box._say_image_overrides(hostile, f"/w{hostile}", "/c", packaged=False)
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and "\x9b" not in out and "‮" not in out
+    assert "USER" in out and "WORKDIR" in out
+
+
+def test_the_packaged_image_workdir_is_foldyards_own(capsys):
+    # foldyard's generic box sets WORKDIR /workspace for its own build; nothing of yours is dropped.
+    box._say_image_overrides("", "/workspace", "/c", packaged=True)
+    assert capsys.readouterr().out == ""
+    packaged = config.packaged_box_image("t:latest")
+    assert box._packaged(packaged)
+    assert not box._packaged({"dockerfile": "box.Dockerfile", "tag": "t:latest"})
 
 
 def _env_values(run: list[str]) -> list[str]:

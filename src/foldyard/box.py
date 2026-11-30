@@ -713,8 +713,7 @@ def _build_img(engine: str, main: Path, env: dict) -> int:
     cmd, tail = boximage.build_parts(engine, img, _box_image_fingerprint(main), context)
     # Only a project's own image moves: its context is the repo, which the box can write. The
     # packaged one's is foldyard's own files, which the VM can't see and the box can't write.
-    packaged = img["dockerfile"] == config.packaged_box_image(img["tag"])["dockerfile"]
-    in_vm = guestcompose.wanted() and not packaged
+    in_vm = guestcompose.wanted() and not _packaged(img)
     rc = _gated_build(cmd, tail, env, context, "box image build", log="box-build", in_vm=in_vm)
     if rc != 0:
         stack._say_registry_logins()
@@ -795,6 +794,61 @@ def _image_id_user(engine: str, img: str, env: dict) -> tuple[str, str]:
         return "", ""
     image_id, _, user = out.stdout.strip().partition("\t")
     return image_id, user.strip()
+
+
+def _packaged(img: dict) -> bool:
+    """Whether ``img`` (a :func:`config.box_image`) is foldyard's packaged generic box."""
+    return img["dockerfile"] == config.packaged_box_image(img["tag"])["dockerfile"]
+
+
+# The image's USER and WORKDIR, each JSON-quoted so neither can split the other.
+_USER_WORKDIR = "[{{json .Config.User}},{{json .Config.WorkingDir}}]"
+# A USER that is the root the box runs as anyway: nothing of the image's is dropped.
+_ROOT_USERS = frozenset({"", "0", "root", "0:0", "root:root", "root:0", "0:root"})
+
+
+def _image_user_workdir(engine: str, img: str, env: dict) -> tuple[str, str]:
+    """The image's USER and WORKDIR (``("", "")`` when it can't be inspected or says nothing
+    readable). The image is built from a Dockerfile the box can write: both are the box's text."""
+    out = subprocess.run(
+        [engine, "image", "inspect", img, "--format", _USER_WORKDIR],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if out.returncode != 0:
+        return "", ""
+    try:
+        said = json.loads(out.stdout)
+    except ValueError:
+        return "", ""
+    if not (isinstance(said, list) and len(said) == 2 and all(isinstance(s, str) for s in said)):
+        return "", ""
+    return said[0], said[1]
+
+
+def _say_image_overrides(user: str, workdir: str, checkout: str, *, packaged: bool) -> None:
+    """Say which of the image's USER and WORKDIR the box doesn't use (#240). The box always runs
+    as root — in a rootless engine that is the VM's user, the one that can write the checkout —
+    and starts in the checkout at the path it has on your computer, which git worktrees, the
+    engine and the agents' transcripts rely on. foldyard's packaged image sets a WORKDIR for its
+    own build, so nothing of yours is dropped there."""
+    if packaged:
+        return
+    dropped = []
+    if user.strip() not in _ROOT_USERS:
+        dropped.append(f"USER {printable(user)}")
+    if workdir not in ("", "/", checkout):
+        dropped.append(f"WORKDIR {printable(workdir)}")
+    if not dropped:
+        return
+    verb = "aren't" if len(dropped) > 1 else "isn't"
+    print(
+        f"ℹ The box image's {' and '.join(dropped)} {verb} used: the box runs as root (the VM's "
+        f"user, not your computer's root) in the checkout, at its path on your computer "
+        f"({checkout})."
+    )
+    print("  Why: `fy docs configuration`, under [box] image.")
 
 
 def _packages_dockerfile(base: str, user: str, packages: list[str]) -> str:
@@ -2776,6 +2830,9 @@ def _up(
             _err("  Look at what is in that slot on your computer, remove it, then `fy box up`.")
             return 1
     print(f"▶ starting long-lived dev box {box} (network {net})…")
+    _say_image_overrides(
+        *_image_user_workdir(engine, img, env), checkout, packaged=_packaged(config.box_image())
+    )
     if config.claude_enabled():
         print(
             f"  claude home → {claude_in_box} (in box); transcripts → {transcripts_dir} (on your computer; survives nuke)"
