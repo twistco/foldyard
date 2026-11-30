@@ -1682,7 +1682,9 @@ def _register_existing(
 
 
 def init_config(name: str) -> int:
-    """Run the consumer's ``[project].worktree_init`` script for ``name`` — INSIDE THE YARD.
+    """Give worktree ``name`` main's adopted ``foldyard.local.toml`` if it has none
+    (:func:`_local_copy`), then run the consumer's ``[project].worktree_init`` script for it —
+    INSIDE THE YARD.
 
     The script's whole job is copying each project's gitignored local config (env files, editor
     and agent settings) from the source checkout into the new one. Both live in the mount, so it

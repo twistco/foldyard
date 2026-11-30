@@ -1964,10 +1964,12 @@ def worktree_remount(
 def worktree_init(
     name: str = typer.Argument(..., help="worktree dir name (under the worktrees root)"),
 ) -> None:
-    """Re-run the consumer's worktree-init script for a worktree, in the VM.
+    """Bring a worktree the files git doesn't: main's foldyard.local.toml, then the init script.
 
-    `worktree add` does this for you; use this when it skipped (no box image built yet) or after
-    changing the init script."""
+    Copies main's adopted foldyard.local.toml if the worktree has none (a worktree a box made never
+    got one), then re-runs the consumer's worktree-init script in the VM. `worktree add` does both
+    for you; use this when it skipped (no box image built yet), after changing the init script, or
+    when a worktree's box is refused for want of `keyless`."""
     from . import worktree
 
     raise typer.Exit(worktree.init_config(name))
