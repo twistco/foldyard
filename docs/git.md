@@ -226,7 +226,9 @@ worktree's config is adopted for the first time, main's keyless `claude`/`codex`
 into the worktree, so its box can use them from the start. That happens wherever the first adoption
 is: at `fy worktree add`, at the prompt from `WORKTREE=<name> fy box up` or `fy up`, from
 `WORKTREE=<name> fy config adopt`, or in the TUI. Only modes main has on are copied, never one the
-worktree's mode already sets, and a later adoption copies nothing.
+worktree's mode already sets. A later adoption copies an agent's mode only when it's the one that
+first gives that agent a `keyless`: a worktree adopted before it had main's `foldyard.local.toml`
+gets the modes once the file arrives. Any other later adoption copies nothing.
 
 `fy worktree add <name> --box` then brings the worktree's box up, the same as running
 `WORKTREE=<name> fy box up`. If its config wasn't adopted it doesn't start the box, and says so.

@@ -230,12 +230,23 @@ def dummy_box_args(taxonomy: dict, kind: str) -> list[str]:
 # the agents themselves write it to. Read in the box, of the box's own files.
 
 
-def no_keyless_block(table: str, worktree: str = "") -> str:
+def no_keyless_here(table: str) -> str:
+    """:func:`no_keyless_block` for the checkout this process is in. Whether it holds a
+    ``foldyard.local.toml`` only chooses the hint, so a plain look at the path is enough."""
+    from . import config
+
+    local = config.repo_root() / "foldyard.local.toml"
+    return no_keyless_block(table, config.active_worktree(), has_local=os.path.lexists(local))
+
+
+def no_keyless_block(table: str, worktree: str = "", *, has_local: bool = False) -> str:
     """The refusal for a declared ``[claude]``/``[codex]`` with no ``keyless``: why, and the one
     line that fixes it, in the personal file — which credential you pay for is yours, and a
     ``keyless`` in the shared file prompts every colleague for one they may not have. In a
     ``worktree``, main's file usually says it already and the worktree's copy is what's missing,
-    so it also says how to bring that along. The name is printed inert: a box can make one."""
+    so it also says how to bring that along — unless it ``has_local`` a file of its own, which
+    ``fy worktree init`` keeps: then the edit above is the fix. The name is printed inert: a box
+    can make one."""
     kinds = {
         "claude": (
             ('"oauth"', "a token from `claude setup-token` on your computer"),
@@ -254,13 +265,13 @@ def no_keyless_block(table: str, worktree: str = "") -> str:
         f"      [{table}]{choices}\n"
         "    (one of them), then retry; you'll be asked to adopt the change."
     )
-    if worktree:
+    if worktree and not has_local:
         from .term import printable  # lazy: this module stays stdlib-only at import
 
         name = printable(shlex.quote(worktree))
         text += (
-            "\n    In a worktree: if main's foldyard.local.toml says it already, this worktree"
-            "\n    has no copy of it. `fy worktree init "
+            "\n    This worktree has no foldyard.local.toml: if main's says it already,"
+            "\n    `fy worktree init "
             f"{name}` on your computer copies main's adopted one."
         )
     return text

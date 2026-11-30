@@ -707,6 +707,12 @@ def test_the_no_keyless_refusal_in_a_worktree_says_how_to_bring_mains_file_along
     assert "fy worktree init" not in keyless.no_keyless_block("claude")
 
 
+def test_a_worktree_with_its_own_local_toml_is_told_to_edit_it_not_to_init():
+    # `fy worktree init` keeps a file already there, so it can't fix this one.
+    text = keyless.no_keyless_block("claude", worktree="feat", has_local=True)
+    assert "fy worktree init" not in text and "foldyard.local.toml" in text
+
+
 def test_the_no_keyless_refusal_prints_a_box_made_worktree_name_inert():
     # The name is a directory the box can make.
     text = keyless.no_keyless_block("codex", worktree="x\x1b]0;pwned\x07")

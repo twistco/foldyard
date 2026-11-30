@@ -1799,7 +1799,7 @@ def claude(args: list[str] | None = None) -> int:
         _err("✗ claude not on PATH — add a [claude] table to foldyard.toml, then `fy box up`.")
         return 1
     if not config.claude_keyless():  # no in-box login (ADR-0008, amended 2026-11-18)
-        _err(keyless.no_keyless_block("claude", config.active_worktree()))
+        _err(keyless.no_keyless_here("claude"))
         return 1
     if not _await_credential("claude", "Claude", config.claude_keyless()):
         return 130
@@ -1987,7 +1987,7 @@ def codex(args: list[str] | None = None) -> int:
         _err("✗ codex not on PATH — add a [codex] table to foldyard.toml, then `fy box up`.")
         return 1
     if not config.codex_keyless():  # no in-box login (ADR-0008, amended 2026-11-18)
-        _err(keyless.no_keyless_block("codex", config.active_worktree()))
+        _err(keyless.no_keyless_here("codex"))
         return 1
     if not _await_credential("codex", "Codex", config.codex_keyless()):
         return 130

@@ -375,12 +375,23 @@ def test_an_agent_table_without_keyless_is_refused(monkeypatch, table):
     assert f"[{table}] has no `keyless`" in block and "foldyard.local.toml" in block
 
 
-def test_the_refusal_in_a_worktree_names_it(monkeypatch):
+def test_the_refusal_in_a_worktree_names_it(monkeypatch, tmp_path):
     _wire(monkeypatch)
     monkeypatch.setattr(preflight.config, "claude_enabled", lambda: True)
     monkeypatch.setattr(preflight.config, "active_worktree", lambda: "feat")
+    monkeypatch.setattr(preflight.config, "repo_root", lambda: tmp_path)  # no local toml there
     [block] = preflight.agent_issues()
     assert "fy worktree init feat" in block
+
+
+def test_the_refusal_in_a_worktree_with_its_own_local_toml_never_offers_init(monkeypatch, tmp_path):
+    _wire(monkeypatch)
+    monkeypatch.setattr(preflight.config, "claude_enabled", lambda: True)
+    monkeypatch.setattr(preflight.config, "active_worktree", lambda: "feat")
+    monkeypatch.setattr(preflight.config, "repo_root", lambda: tmp_path)
+    (tmp_path / "foldyard.local.toml").write_text("# mine, no keyless\n")
+    [block] = preflight.agent_issues()
+    assert "fy worktree init" not in block
 
 
 @pytest.mark.parametrize(("table", "kind"), [("claude", "oauth"), ("codex", "chatgpt")])
