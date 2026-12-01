@@ -224,7 +224,7 @@ def _warn_stale_pooled_ports(engine: str, box: str, env: dict) -> None:
         baked = json.loads(raw)
         if not isinstance(baked, dict):
             return
-        pools, bases = config.port_pools(), config.project_port_bases()
+        pools, bases = config.port_pools(), config.port_bases()
         offsets = stack.worktree_offsets()
         moved = []
         for name, ports in sorted(stack.worktree_ports().items()):
