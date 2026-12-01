@@ -2098,9 +2098,21 @@ def _project_ports() -> dict:
         main = stack.main_checkout_of(Path(root))
     if main is None or main == Path(os.path.realpath(root)):
         return _table("ports")
-    toml = _tree_toml(main) if in_box() else (_host_toml(main) or {})
+    return _checkout_ports(main)
+
+
+def _checkout_ports(checkout: Path) -> dict:
+    """The ``[ports]`` table of the checkout at ``checkout``, as `fy` run inside it reads it: on
+    your computer its ADOPTED config (``{}`` before anything is adopted), in a box its tree."""
+    toml = _tree_toml(checkout) if in_box() else (_host_toml(checkout) or {})
     ports = toml.get("ports")
     return ports if isinstance(ports, dict) else {}
+
+
+def checkout_port_bases(checkout: Path) -> dict[str, int]:
+    """:func:`port_bases` of the checkout at ``checkout`` (:func:`_checkout_ports`): the base a
+    worktree's own `fy up` adds its offset to, where its branch moved a key's base from main's."""
+    return _bases_of(_checkout_ports(checkout))
 
 
 def _declared_pools(table: dict) -> tuple[dict[str, range], list[str]]:

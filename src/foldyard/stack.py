@@ -397,7 +397,8 @@ def worktree_ports() -> dict[str, dict[str, int]]:
 def _held_without_record(exclude: str) -> dict[str, dict[int, str]]:
     """Per pooled key, the ports in its pool already published without a pool record: main's base,
     and the band port of every other registered worktree that has none (registered before the
-    pool) — port → who holds it."""
+    pool) — port → who holds it. A band port is its offset on main's base (`WORKTREE=<name> fy up`
+    from main) and on its own (`fy up` inside it), which differ where its branch moved the base."""
     from . import worktree_registry
 
     pools = config.port_pools()
@@ -408,15 +409,24 @@ def _held_without_record(exclude: str) -> dict[str, dict[int, str]]:
     # The host's record of each worktree's offset, never `_offset`: WT_OFFSET is one invocation's
     # override, and read for every worktree it would make each of them hold that one port.
     offsets = worktree_offsets()
+    main = main_repo()
+    checkouts = worktree_registry.checkouts(main)
+    banded: list[tuple[str, int, dict[str, int]]] = []  # name, offset, its own bases
+    for name in worktree_registry.names(main):
+        if name != exclude:
+            path = checkouts.get(name)
+            own = config.checkout_port_bases(path) if path is not None else {}
+            banded.append((name, offsets.get(name, _hashed_offset(name)), own))
     held: dict[str, dict[int, str]] = {}
     for key, pool in pools.items():
         base = bases[key]
         mine = {base: "main"} if base in pool else {}
-        for name in worktree_registry.names(main_repo()):
+        for name, offset, own in banded:
             # No record, or one a changed pool left behind: either way it publishes on its band.
-            if name != exclude and recorded.get(name, {}).get(key) not in pool:
-                if (port := base + offsets.get(name, _hashed_offset(name))) in pool:
-                    mine[port] = name
+            if recorded.get(name, {}).get(key) not in pool:
+                for port in {base + offset, own.get(key, base) + offset}:
+                    if port in pool:
+                        mine[port] = name
         held[key] = mine
     return held
 

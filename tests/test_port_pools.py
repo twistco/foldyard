@@ -642,3 +642,24 @@ def test_adopting_a_box_made_worktree_from_inside_it_claims_from_the_projects_po
     fresh_config(FOLDYARD_REPO=wt)
     assert config.port_bases() == {}  # nothing adopted here
     assert stack.claim_ports("old") == {"APP_PORT": 3001}
+
+
+def test_a_worktree_on_its_band_holds_the_port_its_own_base_puts_in_the_pool(
+    main_and_old_branch, fresh_config
+):
+    # `fy up` inside old publishes its own base + offset, `WORKTREE=old fy up` from main main's: a
+    # branch that moved the pooled key's base puts the first in the pool (PR #244's review).
+    _main, wt = main_and_old_branch
+    (wt / "foldyard.toml").write_text('[project]\nname = "t"\n[ports]\nAPP_PORT = 2961\n')
+    assert stack.pool_holders() == {"APP_PORT": {3002: "old"}}  # 2961 + 41; main's 3041 is clear
+
+
+def test_a_worktrees_own_base_counts_only_once_adopted(main_and_old_branch, monkeypatch):
+    # The box can write the tree: read there, a base would let it fill the pool on your computer.
+    main, wt = main_and_old_branch
+    (wt / "foldyard.toml").write_text('[project]\nname = "t"\n[ports]\nAPP_PORT = 2961\n')
+    adopted = main.resolve()
+    monkeypatch.setattr(
+        config, "_host_toml", lambda root: config._tree_toml(root) if root == adopted else None
+    )
+    assert stack.pool_holders() == {"APP_PORT": {}}
