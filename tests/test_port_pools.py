@@ -614,3 +614,52 @@ def test_two_keys_on_one_base_are_left_alone_where_no_pool_is_involved(repo, fre
     stack.claim_ports("feat")
     assert stack._shares_a_pooled_port("") is False  # main
     assert stack._shares_a_pooled_port("feat") is False  # API/PUBLIC share 3050, no pool involved
+
+
+def test_a_branch_from_before_the_key_still_claims_from_the_projects_pool(
+    main_and_old_branch, fresh_config
+):
+    # A branch cut before the key: main's base is what the pool is beside, never the branch's.
+    _main, wt = main_and_old_branch
+    (wt / "foldyard.toml").write_text('[project]\nname = "t"\n[ports]\nPG_PORT = 5533\n')
+    fresh_config(FOLDYARD_REPO=wt)
+    assert stack.pool_holders(exclude="old") == {"APP_PORT": {}}
+    assert stack.claim_ports("old") == {"APP_PORT": 3001}
+
+
+def test_adopting_a_box_made_worktree_from_inside_it_claims_from_the_projects_pool(
+    main_and_old_branch, fresh_config, monkeypatch
+):
+    # Live on Tangible (2026-12-01): box Claude made the worktree with `fy worktree add`; on your
+    # computer `fy worktree add <name>` run inside it raised KeyError. Its tree has the pool, but
+    # your computer reads only what it adopted, and nothing is adopted for that checkout yet.
+    main, wt = main_and_old_branch
+    (wt / "foldyard.toml").write_text((main / "foldyard.toml").read_text())
+    adopted = main.resolve()
+    monkeypatch.setattr(
+        config, "_host_toml", lambda root: config._tree_toml(root) if root == adopted else None
+    )
+    fresh_config(FOLDYARD_REPO=wt)
+    assert config.port_bases() == {}  # nothing adopted here
+    assert stack.claim_ports("old") == {"APP_PORT": 3001}
+
+
+def test_a_worktree_on_its_band_holds_the_port_its_own_base_puts_in_the_pool(
+    main_and_old_branch, fresh_config
+):
+    # `fy up` inside old publishes its own base + offset, `WORKTREE=old fy up` from main main's: a
+    # branch that moved the pooled key's base puts the first in the pool (PR #244's review).
+    _main, wt = main_and_old_branch
+    (wt / "foldyard.toml").write_text('[project]\nname = "t"\n[ports]\nAPP_PORT = 2961\n')
+    assert stack.pool_holders() == {"APP_PORT": {3002: "old"}}  # 2961 + 41; main's 3041 is clear
+
+
+def test_a_worktrees_own_base_counts_only_once_adopted(main_and_old_branch, monkeypatch):
+    # The box can write the tree: read there, a base would let it fill the pool on your computer.
+    main, wt = main_and_old_branch
+    (wt / "foldyard.toml").write_text('[project]\nname = "t"\n[ports]\nAPP_PORT = 2961\n')
+    adopted = main.resolve()
+    monkeypatch.setattr(
+        config, "_host_toml", lambda root: config._tree_toml(root) if root == adopted else None
+    )
+    assert stack.pool_holders() == {"APP_PORT": {}}
