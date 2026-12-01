@@ -2159,6 +2159,13 @@ def port_pools() -> dict[str, range]:
     return {} if problems or _pool_clashes(pools, _bases_of(table)) else pools
 
 
+def project_port_bases() -> dict[str, int]:
+    """The project's ``[ports]`` bases: main checkout's, from the table :func:`port_pools` reads.
+    What a pool sits beside — main's port, and the band of a worktree from before the pool — so read
+    from the same checkout as the pool, never the ambient one, whose branch may not have the key."""
+    return _bases_of(_project_ports())
+
+
 def port_pool_problems() -> list[str]:
     """What's wrong with the ``[ports]`` pools — reported by ``fy worktree add`` (which refuses)
     and ``fy doctor``. Empty when every pool can be used."""

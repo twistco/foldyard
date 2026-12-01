@@ -403,13 +403,14 @@ def _held_without_record(exclude: str) -> dict[str, dict[int, str]]:
     pools = config.port_pools()
     if not pools:
         return {}
+    bases = config.project_port_bases()
     recorded = recorded_pool_ports()
     # The host's record of each worktree's offset, never `_offset`: WT_OFFSET is one invocation's
     # override, and read for every worktree it would make each of them hold that one port.
     offsets = worktree_offsets()
     held: dict[str, dict[int, str]] = {}
     for key, pool in pools.items():
-        base = config.port_bases()[key]
+        base = bases[key]
         mine = {base: "main"} if base in pool else {}
         for name in worktree_registry.names(main_repo()):
             # No record, or one a changed pool left behind: either way it publishes on its band.

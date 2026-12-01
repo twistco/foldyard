@@ -2112,6 +2112,7 @@ def test_the_git_calls_that_can_run_repo_code_switch_hooks_off(fake_main):
 def pooled(fake_main, monkeypatch):
     """main's config pools APP_PORT over 3001-3003; every worktree's band is far from it."""
     monkeypatch.setattr(config, "port_bases", lambda: {"APP_PORT": 3000})
+    monkeypatch.setattr(config, "project_port_bases", lambda: {"APP_PORT": 3000})
     monkeypatch.setattr(config, "port_pools", lambda: {"APP_PORT": range(3001, 3004)})
     monkeypatch.setattr(config, "port_pool_problems", lambda: [])
     monkeypatch.setattr(stack, "_hashed_offset", lambda name: 50)  # recorded 50, 51, … in turn
