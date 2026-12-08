@@ -170,6 +170,7 @@ def test_unregistering_publishes(main, monkeypatch):
 def pooled(main, monkeypatch):
     monkeypatch.setattr(stack, "main_repo", lambda: main)
     monkeypatch.setattr(config, "port_bases", lambda: {"APP_PORT": 3000, "PG_PORT": 5533})
+    monkeypatch.setattr(config, "project_port_bases", lambda: {"APP_PORT": 3000, "PG_PORT": 5533})
     monkeypatch.setattr(config, "port_pools", lambda: {"APP_PORT": range(3001, 3006)})
     monkeypatch.setattr(stack, "_pins", lambda main: {})
     monkeypatch.setattr(stack, "_hashed_offset", lambda name: 40)
