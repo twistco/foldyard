@@ -944,6 +944,7 @@ def adopt(cfg: config.Config, *, reviewed: str | None = None, baseline: str | No
     caller because every adoption comes through here — ``add``, the launch gate's prompt, ``fy
     config adopt``, the TUI — and a door that forgot to seed left a box with ``claude``/``codex``/
     ``copilot`` off.
+    """
     _require_host()
     drift = inspect(cfg)
     if not cfg.worktree:  # its worktrees root, as the tree about to be adopted declares it

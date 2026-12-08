@@ -362,6 +362,7 @@ def _mirror_dir(
     only: str | None = None,
     uuid_dirs: bool = False,
 ) -> None:
+    held = (only is not None or uuid_dirs) and depth == 0
     for name in sorted(os.listdir(src_fd)):
         # What the tally names is for reporting only, and the box chose it: kept inert from here.
         path = f"{rel}{printable(name)}"
