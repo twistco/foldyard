@@ -41,6 +41,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import boxmounts, config, mountwrite, stack
+from .term import printable
 
 
 def _err(*a: object) -> None:
@@ -361,9 +362,9 @@ def _mirror_dir(
     only: str | None = None,
     uuid_dirs: bool = False,
 ) -> None:
-    held = (only is not None or uuid_dirs) and depth == 0
     for name in sorted(os.listdir(src_fd)):
-        path = f"{rel}{name}"
+        # What the tally names is for reporting only, and the box chose it: kept inert from here.
+        path = f"{rel}{printable(name)}"
         try:
             mode = _lstat_at(src_fd, name).st_mode
         except FileNotFoundError:
@@ -373,7 +374,7 @@ def _mirror_dir(
             tally.errors.append(f"{path}: {e.strerror or e}")
             continue
         if only is not None and depth == 0 and name != only:
-            tally.refused.append(name)
+            tally.refused.append(printable(name))
             continue
         if uuid_dirs and depth == 0:
             # Copilot's non-session siblings (lock dirs, the session index) aren't refused — they
@@ -387,7 +388,7 @@ def _mirror_dir(
             else:
                 _mirror_subdir(src_fd, dst_fd, name, path, depth, dry, tally)
         elif held:  # the project's name, but Claude only ever makes a folder there
-            tally.refused.append(f"{name} (not a folder)")
+            tally.refused.append(f"{printable(name)} (not a folder)")
         elif stat.S_ISREG(mode):
             _copy_file(src_fd, dst_fd, name, path, dry, tally)
         else:

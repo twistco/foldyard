@@ -5,11 +5,10 @@ list guards — in-box `fy ps` reaches the engine via the socket foldyard mounts
 work), and in-box `fy verify` is ALL PASS, including the dev-box posture checks that only run
 inside (no SSH key material, `git push` refused) — then `fy box down`.
 
-Host tier (tests/e2e_host.py). The box bind-mounts the checkout at its host path, and a VM's mount
-set is init-only, so the module RECREATES the VM from its own example copy first (`fy machine
-recreate --yes`) — the one module that needs the VM to mount its copy; the others' stacks ship
-their build context over the socket. The example's origin is this PUBLIC repo, on purpose: the
-push probe used to be `ls-remote`, which a public origin answers with no credential (so this
+Host tier (tests/e2e_host.py). The box bind-mounts the checkout at its host path, which every
+module's copy shares (the host tier's one checkout, which the compose client in the VM reads too),
+and the module RECREATES the VM from it first (`fy machine recreate --yes`) for a fresh one. The
+example's origin is this PUBLIC repo, on purpose: the push probe used to be `ls-remote`, which a public origin answers with no credential (so this
 fixture had to name a nonexistent private one — docs/archive/verify-false-pass.md, 2026-09-13).
 It is a dry-run push now, refused without write access on any repo; a public origin is the case
 that proves it. Lima 2.2.0, Fedora 44 guest.
@@ -26,6 +25,7 @@ from e2e_host import (
     PROJECT,
     _adopt_on_host,
     _service_is_listed,
+    engine,
     example_copy,
     export_vm_socket,
     fy,
@@ -36,6 +36,7 @@ from e2e_host import (
 pytestmark = host_tier
 
 BOX = f"{PROJECT}-devbox"
+ALPINE = "docker.io/library/alpine"
 # A sibling worktree registered BEFORE the box is created: main's box masks its declared
 # dependency dir (`[box].shadow_volumes`, the example's `api/.venv`) read-only (#91).
 OTHER = "other"
@@ -46,11 +47,13 @@ LINKED = "linked"
 # One `fy worktree add` makes for real, once the box image exists: its files are checked out in a
 # container from that image, never on your computer.
 FRESH = "fresh"
+# One the BOX makes (`fy worktree add`, in it), then registered on your computer.
+MADE = "made"
 
 
 @pytest.fixture(scope="module")
-def repo(tmp_path_factory):
-    r = example_copy(tmp_path_factory.mktemp("box"))
+def repo():
+    r = example_copy()
     subprocess.run(
         ["git", "remote", "add", "origin", "https://github.com/twistco/foldyard.git"],
         cwd=str(r),
@@ -63,13 +66,13 @@ def repo(tmp_path_factory):
     )
     fy_ok(["worktree", "add", OTHER, "--yes"], r, timeout=300)  # registers it (the host's list)
     _adopt_on_host(other)  # so the teardown's `worktree remove` can resolve its stack
-    fy_ok(["machine", "recreate", "--yes"], r, timeout=900)  # so the VM mounts THIS copy
+    fy_ok(["machine", "recreate", "--yes"], r, timeout=900)  # a fresh VM for the box
     export_vm_socket()
     fy_ok(["up"], r)
     fy_ok(["box", "up"], r, timeout=1500)
     yield r
     fy(["box", "down"], r, timeout=300)
-    for name in (FRESH, OTHER, LATE, LINKED):  # FRESH: if its test failed
+    for name in (FRESH, OTHER, LATE, LINKED, MADE):  # FRESH, MADE: if their tests failed
         if _other(r, name).exists():
             fy(["worktree", "remove", name, "--yes", "--force"], r, timeout=600)
     fy(["down"], r, timeout=180)
@@ -87,6 +90,30 @@ def test_box_ps_shows_the_running_box(repo):
 def test_in_box_fy_ps_reaches_the_engine_over_container_host(repo):
     inside = fy_ok(["box", "exec", "fy ps"], repo, timeout=300)
     assert _service_is_listed(inside.out, PROJECT, "api"), inside.out
+
+
+def test_a_hooks_box_exec_from_a_worktree_made_inside_main_runs_in_mains_box(repo):
+    # Claude Code's `.claude/worktrees/<x>` is no fy worktree, but a commit there runs the
+    # project's git hooks, which dispatch into the box with FOLDYARD_REPO set to the worktree: it
+    # runs in main's box, which sees the path as it is. Every other verb there is refused.
+    wt = repo / ".claude" / "worktrees" / "hook"
+    subprocess.run(
+        ["git", "worktree", "add", "-q", "-b", "hook", str(wt)], cwd=str(repo), check=True
+    )
+    try:
+        ran = fy_ok(
+            ["box", "exec", "--skip-if-down", "pwd"],
+            wt,
+            timeout=120,
+            env_extra={"FOLDYARD_REPO": str(wt)},
+        )
+        assert str(wt) in ran.out.splitlines(), ran.out
+        refused = fy(["mode", "show"], wt, timeout=60)
+        assert refused.rc != 0 and "is a worktree made outside fy" in refused.out, refused.out
+    finally:
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", str(wt)], cwd=str(repo), check=False
+        )
 
 
 def test_in_box_verify_is_all_pass(repo):
@@ -238,3 +265,107 @@ def test_worktree_add_checks_the_files_out_in_the_yard(repo):
     assert (
         _git(repo, "rev-parse", f"{ref}^").strip() == _git(repo, "rev-parse", f"wt/{FRESH}").strip()
     )
+
+
+def _in_box(repo, cmd, ok=True):
+    return (fy_ok if ok else fy)(["box", "exec", cmd], repo, timeout=300)
+
+
+def test_a_box_makes_a_worktree_and_your_computer_registers_it(repo):
+    # Made by the box alone: a volume over the dependency dir, through the socket it already holds.
+    wt, venv = _other(repo, MADE), _other(repo, MADE) / "api" / ".venv"
+    made = _in_box(repo, f"cd {repo} && fy worktree add {MADE}")
+    assert "api/.venv is on a volume in this box" in made.out, made.out
+    assert "no volume on" not in made.out, made.out
+    assert (wt / "compose.yml").read_text() == (repo / "compose.yml").read_text()
+    assert _git(wt, "rev-parse", "--abbrev-ref", "HEAD").strip() == f"wt/{MADE}"
+    _in_box(repo, f"touch {venv}/installed")
+    assert list(venv.iterdir()) == []  # nothing reached your computer's disk
+    assert _git(wt, "status", "--porcelain") == ""
+    clean = _in_box(repo, f'[ -z "$(git -C {wt} status --porcelain)" ] && echo FY-CLEAN')
+    assert "FY-CLEAN" in clean.out, clean.out
+    # Neither side calls it a problem, and it has no stack.
+    doctor = _in_box(repo, f"cd {repo} && fy doctor", ok=False)
+    assert f"{wt}/" not in doctor.out, doctor.out  # (LINKED's link is rightly still named)
+    assert "(made in a box)" in fy_ok(["worktree", "list"], repo, timeout=120).out
+    up = _in_box(repo, f"cd {wt} && fy up", ok=False)
+    assert up.rc != 0 and f"a box made '{MADE}'" in up.out, up.out
+
+    # The dir under a volume is read-only, and the share holds the box's root to that: a net for
+    # while a restart has the mount off…
+    net = f"mkdir -m 555 {wt}/net && touch {wt}/net/x"
+    blocked = _in_box(repo, net, ok=False)
+    assert blocked.rc != 0 and "Permission denied" in blocked.out, blocked.out
+    _in_box(repo, f"rmdir {wt}/net")
+    # …which is short: the box's own start puts it back, what was in it and all.
+    assert engine("restart", "-t", "1", BOX, timeout=120).returncode == 0
+    back = fy(
+        [
+            "box",
+            "exec",
+            f"for i in $(seq 40); do ls {venv} | grep -q installed && exit 0; sleep 1; done; "
+            "cat /tmp/fy-remount.log; exit 1",
+        ],
+        repo,
+        timeout=300,
+    )
+    assert back.rc == 0, back.out
+    again = _in_box(repo, f"cd {repo} && fy worktree add {MADE}")  # already there: nothing to do
+    assert "is on a volume" not in again.out, again.out
+
+    # Uncommitted work keeps it; --force saves that and it goes, volume and all.
+    _in_box(repo, f"touch {wt}/notes")
+    kept = _in_box(repo, f"cd {repo} && fy worktree remove {MADE}", ok=False)
+    assert kept.rc != 0 and "uncommitted work" in kept.out, kept.out
+    saved = _in_box(repo, f"cd {repo} && fy worktree remove {MADE} --force")
+    (ref,) = _git(repo, "for-each-ref", "--format=%(refname)", f"refs/fy/removed/{MADE}-*").split()
+    assert ref in saved.out and _git(repo, "show", "--stat", ref).count("notes") == 1
+    assert not wt.exists()
+    assert f"{PROJECT}-{MADE}-devbox-shadow" not in engine("volume", "ls", "-q").stdout
+    _in_box(repo, f"cd {repo} && fy worktree add {MADE} && touch {venv}/installed")
+
+    # Registered in place: its volume kept, and this box's view of it masked over it.
+    added = fy_ok(["worktree", "add", MADE, "--yes"], repo, timeout=300)
+    assert f"worktree '{MADE}' registered" in added.out, added.out
+    _adopt_on_host(wt)  # so the teardown's `worktree remove` can resolve its stack
+    assert "(made in a box)" not in fy_ok(["worktree", "list"], repo, timeout=120).out
+    masked = _in_box(repo, f"touch {venv}/x", ok=False)
+    assert masked.rc != 0 and "Read-only file system" in masked.out, masked.out
+    assert venv.stat().st_mode & 0o777 == 0o755  # an ordinary dir again, on your computer
+    held = engine(
+        "run", "--rm", "-v", f"{PROJECT}-{MADE}-devbox-shadow-api--venv:/v:ro", ALPINE, "ls", "/v"
+    )
+    assert "installed" in held.stdout, held.stdout + held.stderr
+
+    # Registered since this box was made, and it knows: the list in the to-box says so.
+    refused = _in_box(repo, f"cd {repo} && fy worktree remove {MADE}", ok=False)
+    assert refused.rc != 0 and "registered on your computer" in refused.out, refused.out
+    assert wt.exists()
+
+
+def test_a_box_removes_a_plain_worktree_your_computer_never_registered(repo):
+    wt = _other(repo, "plain-one")
+    _in_box(repo, f"cd {repo} && FY_GIT_SHIM_OFF=1 git worktree add -b plain-one {wt}")
+    listed = _in_box(repo, f"cd {repo} && fy worktree list").out
+    assert "(not registered)" in next(ln for ln in listed.splitlines() if "plain-one" in ln), listed
+    # Committed in the box, which leaves the index your computer sees behind: not uncommitted work.
+    _in_box(
+        repo,
+        f"cd {wt} && echo x > f && git add f && "
+        "git -c user.name=t -c user.email=t@t commit -qm x && fy worktree remove plain-one",
+    )
+    assert not wt.exists()
+    assert _git(repo, "show", "plain-one:f") == "x\n"  # its branch stays
+
+
+def test_the_boxs_git_points_a_plain_worktree_at_the_verb(repo):
+    out, inside = _other(repo, "plain"), f"{repo}/.claude/worktrees/plain"
+    for path in (out, "/tmp/plain"):
+        r = _in_box(repo, f"cd {repo} && git worktree add -b plain {path}", ok=False)
+        assert r.rc != 0 and "fy worktree add plain" in r.out, r.out
+    assert not out.exists()
+    r = _in_box(repo, f"cd {repo} && git worktree prune", ok=False)
+    assert r.rc != 0 and "can't see" in r.out, r.out
+    made = _in_box(repo, f"cd {repo} && git worktree add -b plain {inside}")
+    assert "don't install" in made.out, made.out
+    _in_box(repo, f"cd {repo} && git worktree remove {inside} && git branch -D plain")

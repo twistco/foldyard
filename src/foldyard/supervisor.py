@@ -4,7 +4,9 @@
 Reads the authoritative mode file (devmode.py) every couple of seconds and reconciles
 the daemons to it: switching an injector on rewrites the proxy's live rule set,
 setting an axis to off stops its daemon, and a lapsed `user` TTL kills the daemon AND
-writes the axis back to off (the structural guarantee that emergencies never linger).
+writes the axis back to off (the structural guarantee that emergencies never linger). The tick
+never runs compose for it: a running stack the lapse changed is reported (a notification and a
+`fy doctor` row), not recreated.
 Each tick also stamps a project-shared liveness heartbeat (so the launch paths can tell a
 healthy holder from a wedged one) and refreshes each active worktree's mirror with daemon
 health so box sessions' `fy mode` shows live status. Capability probes ride the tick too:
@@ -59,6 +61,7 @@ from . import (
     worktree_registry,
 )
 from .plugins import CapabilityProbe
+from .term import printable
 
 TICK_SECONDS = 2.0
 RESTART_BACKOFF = 10.0
@@ -536,9 +539,20 @@ def restart() -> int:
     return 1
 
 
+def _inert(text: str) -> str:
+    """Log text as `fy host logs` writes it: each line with its control sequences and characters
+    gone (:func:`guestcompose.printable`). A child daemon's output goes into the log as it wrote
+    it, and an older foldyard wrote box-chosen names raw, so the file can carry an escape sequence
+    the box chose; foldyard's own lines now show those as their escapes, which this keeps."""
+    from .guestcompose import printable as clean
+
+    return "\n".join(clean(line) for line in text.split("\n"))
+
+
 def logs(lines: int = 50, follow: bool = False) -> int:
     """`fy host logs [-n N] [-f]`: the supervisor's log — its own lines and every child daemon's,
-    ISO-stamped. ``-f`` keeps following (from a truncated/replaced file too) until Ctrl-C."""
+    ISO-stamped. ``-f`` keeps following (from a truncated/replaced file too) until Ctrl-C. Written
+    inert (:func:`_inert`)."""
     if (rc := _refuse_in_box("fy host logs")) is not None:
         return rc
     path = config.supervisor_log_file()
@@ -554,7 +568,7 @@ def logs(lines: int = 50, follow: bool = False) -> int:
         if f.tell() > len(chunk) and b"\n" in chunk:
             chunk = chunk.split(b"\n", 1)[1]  # started mid-line
         tail = chunk.splitlines(keepends=True)[-lines:] if lines > 0 else []
-        sys.stdout.write(b"".join(tail).decode(errors="replace"))
+        sys.stdout.write(_inert(b"".join(tail).decode(errors="replace")))
         sys.stdout.flush()
         if not follow:
             return 0
@@ -562,7 +576,7 @@ def logs(lines: int = 50, follow: bool = False) -> int:
             while True:
                 data = f.read()
                 if data:
-                    sys.stdout.write(data.decode(errors="replace"))
+                    sys.stdout.write(_inert(data.decode(errors="replace")))
                     sys.stdout.flush()
                     continue
                 time.sleep(0.5)
@@ -817,7 +831,6 @@ def _spawn(*, grants_cleared: bool = False) -> int | None:
     """Launch `foldyard host run` detached; the launched pid, or None if it couldn't start."""
     env = os.environ.copy()
     env.pop(GRANTS_CLEARED_ENV, None)
-    env.pop("MACHINE_COMPOSE", None)  # a one-off override; the supervisor follows the config
     if grants_cleared:
         env[GRANTS_CLEARED_ENV] = "1"
     # No terminal here, and the spawned supervisor tees its OWN output to host-supervisor.log
@@ -958,26 +971,59 @@ def expire_user_modes() -> dict:
     combination (a rung that can only fail without the identity it consumed) cascades down to
     its default in the SAME atomic write (devmode.settle_incoherent), so an emergency lapse
     always lands on a posture that works offline instead of one that errors until the next
-    interactive `fy mode`."""
+    interactive `fy mode`.
+
+    It never reconciles the stack, and asks neither the engine nor the compose files: compose in
+    the tick can outlast the heartbeat (and get a healthy supervisor bounced), and the box can
+    stall it. A lapse that changes what the stack should run is recorded and SAID instead (a
+    notification, and the `fy doctor` row, which asks whether the stack has caught up,
+    devmode._stack_lapse_check). The token service stops with the level either way, so nothing
+    new is minted meanwhile."""
     lapsed = devmode.read(apply_expiry=False)
-    live = devmode.read(apply_expiry=True)
-    defaults = devmode.axis_defaults()
-    flips = {a: defaults[a] for a in devmode.axes() if lapsed["mode"][a] != live["mode"][a]}
-    if flips:
-        settle = devmode.settle_incoherent(live["mode"])
-        if settle:
+    live = devmode.read(apply_expiry=True)  # the expired levels off, and what they strand settled
+    changed = {a: r for a, r in lapsed["mode"].items() if r != live["mode"][a]}
+    if changed:
+        gone = lapsed["expires"].keys() - live["expires"].keys()
+        expired = {a: r for a, r in changed.items() if a in gone}
+        lowered = {a: r for a, r in changed.items() if a not in gone}
+        flips = {a: live["mode"][a] for a in changed}
+        if lowered:
             log(
                 "TTL expiry strands dependent switches — settling "
-                + ", ".join(f"{a}={r}" for a, r in settle.items())
+                + ", ".join(f"{a}={flips[a]}" for a in lowered)
             )
-        flips.update(settle)
         log(f"TTL expired → {', '.join(f'{a}={r}' for a, r in flips.items())}")
+        settled = live["mode"]
+        # The signatures set_mode compares: a lapse that leaves them equal (an injected header)
+        # changes nothing compose runs. Recorded BEFORE the mode write, so a supervisor that dies
+        # between the two records it again on its next tick, where a lapse already written back
+        # would never come round.
+        shapes_stack = config.has_compose_stack() and devmode.posture_signature(
+            lapsed["mode"]
+        ) != devmode.posture_signature(settled)
+        news = devmode.record_stack_lapse(expired, lowered) if shapes_stack else []
         # force: an expiry is a de-escalation and must NEVER be refused — if settle couldn't
         # fully resolve it (no single downgrade helps), that's surfaced by `fy mode` and gates
         # the next interactive set instead of crashing the supervisor loop.
-        devmode.set_mode(flips, force=True)
-        return {**live["mode"], **settle}
+        devmode.set_mode(flips, force=True, reconcile=False)
+        if news:
+            _tell_stack_lapse(news)
+        return settled
     return live["mode"]
+
+
+def _tell_stack_lapse(entries: list[dict]) -> None:
+    """Push a lapse that changes what this checkout's stack should run (its record's new
+    ``entries``). The supervisor doesn't ask whether the stack runs (an engine call the tick
+    can't afford to wait on), so the message says what a running one still has, and the
+    `fy doctor` row says whether it does."""
+    message = devmode.lapse_message(entries, running=False)
+    wt = config.active_worktree()
+    where = f" [worktree {wt}]" if wt else ""
+    named = [e for e in entries if not e.get("lowered")]
+    levels = ", ".join(f"{e['switch']}={e['level']}" for e in named)
+    log(f"⚠ stack{where}: {message}")
+    _notify(f"fy {config.project()}: {levels} lapsed{where}", message)
 
 
 # Capability-probe results, keyed (worktree, probe name, the probed axis's rung). Each entry
@@ -1320,6 +1366,14 @@ _unregistered_seen: list[str] = []
 _engine_refusals_seen: dict[str, str] = {}  # worktree → the refusal last said
 
 
+def _publish_registered() -> None:
+    """Keep the to-box's list of registered worktrees current (:mod:`foldyard.worktree_published`):
+    one registered by an older foldyard, or before the to-box was there."""
+    from . import worktree_published
+
+    worktree_published.publish(devmode.main_repo())
+
+
 def _report_unregistered() -> None:
     """Log — once per change — the worktree checkouts this host has no record of and therefore
     serves nothing for (:mod:`foldyard.worktree_registry`). Reporting only: that list is exactly
@@ -1327,6 +1381,11 @@ def _report_unregistered() -> None:
     try:
         main = devmode.main_repo()
         stray = worktree_registry.unregistered(main, config.worktrees_root(main))
+        if stray:
+            from . import boxworktree  # one a box made is meant to be unregistered
+
+            made = set(boxworktree.names(main))
+            stray = [n for n in stray if n not in made]
     except OSError as e:  # pragma: no cover — unreadable worktrees root
         log(f"worktrees: registry check failed: {e}")
         return
@@ -1334,10 +1393,11 @@ def _report_unregistered() -> None:
         return
     _unregistered_seen[:] = stray
     if stray:
-        fixes = ", ".join(f"`fy worktree add {n}`" for n in stray)
+        shown = [printable(n) for n in stray]  # the box names them
+        fixes = ", ".join(f"`fy worktree add {n}`" for n in shown)
         log(
             f"⚠ worktrees not registered with this computer — running nothing for them: "
-            f"{', '.join(stray)}. If they are yours: {fixes}."
+            f"{', '.join(shown)}. If they are yours: {fixes}."
         )
 
 
@@ -1379,8 +1439,11 @@ def _report_config_drift(wt: str, cfg: config.Config) -> bool:
         return False
     if not drift.pinned_exists:
         current = _UNADOPTED
-    else:
-        current = drift.tree_digest() if drift.changed else ""
+    elif drift.changed:
+        current = drift.tree_digest()
+    else:  # matching, but for a file that isn't read: said once, like a drift
+        current = f"unread:{','.join(sorted(drift.refused))}" if drift.refused else ""
+    unread = drift.refused_note()
     previous = _config_drift_seen.get(wt)
     if current == previous:
         return drift.pinned_exists
@@ -1396,12 +1459,16 @@ def _report_config_drift(wt: str, cfg: config.Config) -> bool:
         if previous:  # drifted → clean: adopted, reverted, or edited back by hand
             log(f"✓ config{where}: the checkout matches the adopted foldyard.toml again")
         return True
+    if not drift.changed:
+        log(f"⚠ config{where}: {unread}.")
+        return True
     log(
         f"⚠ config{where}: foldyard.toml differs from the copy this host adopted ({current}) — "
         "STILL RUNNING THE ADOPTED ONE. Review with `fy config diff`, then `fy config adopt` "
         "or `fy config revert` (`fy up`/`fy host restart` also ask)."
+        + (f" {unread}." if unread else "")
     )
-    if not previous:
+    if not previous or previous.startswith("unread:"):  # unread was no drift: this is the edge
         _notify(
             f"fy {config.project()}: config drift{where}",
             "foldyard.toml changed — the host keeps running the copy it adopted",
@@ -1664,6 +1731,7 @@ def reconcile_once(children: dict[str, Child], nagged: dict[str, float]) -> None
     # after the machine itself was deleted. Daemons keep the main fallback (`active_worktrees`)
     # so a box coming up always finds a live proxy + CA.
     up = devmode.up_worktrees()
+    _publish_registered()
     _report_unregistered()
     active = devmode.active_worktrees(up)  # + any worktree a launch is bringing up, and main
     desired: dict[str, dict] = {}

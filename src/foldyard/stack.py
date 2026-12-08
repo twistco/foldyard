@@ -25,14 +25,14 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from shutil import which
 
-from . import config, devmode, machine
+from . import buildlog, config, devmode, machine, mountwrite
 
 
 def _err(*a: object) -> None:
@@ -69,22 +69,57 @@ def main_repo() -> Path:
     costs ~3s per invocation, i.e. a 1s timer that can never finish a tick. The answer is a
     function of CWD, which no foldyard process ever changes (no ``os.chdir`` in the package), so
     one resolution per process is correct. Tests that relocate the repo clear it via
-    ``config.clear_caches()``."""
+    ``config.clear_caches()``.
+
+    On your computer, where its records place where fy runs (``config.placement_here``), their
+    main, git or no git: anywhere they refuse, the refusal is said."""
     found = find_main_repo()
     if found is None:
-        _err("✗ not a git repository")
+        placed = None if config.in_box() else config.placement_here()
+        _err(placed.why if placed is not None and placed.why else "✗ not a git repository")
         raise SystemExit(1)
     return found
 
 
+# Git blocks for good on a FIFO in the `.git/config` a box can write (an include), and every verb
+# finds main through the two below first: on your computer each git is bounded, and running out
+# is said. Not in a box: nothing there to keep from it, and its git (the index-split shim) is slow.
+_FIND_MAIN_TIMEOUT = 10
+
+
+def _ask_git(cmd: list[str], where: Path | str, **kw) -> subprocess.CompletedProcess | None:
+    """``_run(cmd)`` — or None, said, when git didn't answer within :data:`_FIND_MAIN_TIMEOUT` on
+    your computer (``where`` names the checkout it was asked in)."""
+    from .term import printable  # lazy: stack is on every verb's path
+
+    try:
+        return _run(cmd, timeout=None if config.in_box() else _FIND_MAIN_TIMEOUT, **kw)
+    except subprocess.TimeoutExpired:
+        _err(
+            f"! git didn't answer within {_FIND_MAIN_TIMEOUT}s in {printable(str(where))}, so it "
+            "is read as no repository. If it never answers, a file its .git/config includes may "
+            "not be a regular file."
+        )
+        return None
+
+
 def find_main_repo() -> Path | None:
     """:func:`main_repo` for a caller that only wants to know: ``None`` outside a git repo, and
-    nothing printed (the CLI's up-front worktree pin runs before every verb, `--help` included)."""
-    out = _run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"])
+    nothing printed (the CLI's up-front worktree pin runs before every verb, `--help` included)
+    — unless git didn't answer (:func:`_ask_git`). On your computer, where its records place where
+    fy runs (``config.placement_here``: ``FOLDYARD_REPO``, else the working directory, as config
+    takes it), their main (``None`` where they refuse), and git isn't asked."""
+    if not config.in_box() and (placed := config.placement_here()) is not None:
+        return placed.main if placed.kind != "refused" else None
+    out = _ask_git(
+        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], "the current directory"
+    )
+    if out is None:
+        return None
     if out.returncode == 0 and out.stdout.strip():
         return Path(out.stdout.strip()).parent
-    out = _run(["git", "rev-parse", "--show-toplevel"])
-    return Path(out.stdout.strip()) if out.returncode == 0 and out.stdout.strip() else None
+    out = _ask_git(["git", "rev-parse", "--show-toplevel"], "the current directory")
+    return Path(out.stdout.strip()) if out and out.returncode == 0 and out.stdout.strip() else None
 
 
 @lru_cache(maxsize=64)
@@ -92,14 +127,20 @@ def main_checkout_of(path: Path) -> Path | None:
     """The main checkout of the git checkout at ``path`` (itself, for main), by real path; ``None``
     outside git. :func:`main_repo` asks the working directory; this asks a given checkout — the one
     whose config is being read (``config._project_ports``). Memoized like it: the TUI asks every
-    second, and which repo a path belongs to doesn't change under a process."""
+    second, and which repo a path belongs to doesn't change under a process — nor does a git that
+    didn't answer (:func:`_ask_git`): None, for the process. On your computer, where its records
+    place ``path``, their main (``None`` where they refuse), and git isn't asked."""
     from .hostgit import REPO_ENV  # lazy: stack is on every verb's path
+
+    if not config.in_box() and (placed := config.placement(path)) is not None:
+        main = placed.main if placed.kind != "refused" else None
+        return Path(os.path.realpath(main)) if main is not None else None
 
     # Without git's location variables, which beat `-C`: an inherited GIT_DIR named another main.
     env = {k: v for k, v in os.environ.items() if k not in REPO_ENV}
     cmd = ["git", "-C", str(path), "rev-parse", "--path-format=absolute", "--git-common-dir"]
-    out = _run(cmd, env=env)
-    if out.returncode != 0 or not out.stdout.strip():
+    out = _ask_git(cmd, path, env=env)
+    if out is None or out.returncode != 0 or not out.stdout.strip():
         return None
     return Path(os.path.realpath(Path(out.stdout.strip()).parent))
 
@@ -200,6 +241,11 @@ def _offset(name: str) -> int:
     if name in pins:
         return pins[name]
     known = _baked_offsets() if config.in_box() else _recorded_offsets(main, pins)
+    if name not in known and config.in_box():  # registered since this box was made, perhaps
+        from . import worktree_published
+
+        if (published := worktree_published.facts(main)) is not None:
+            known = published.offsets
     return known[name] if name in known else _hashed_offset(name)
 
 
@@ -232,9 +278,20 @@ def _published_ports(name: str) -> dict[str, str]:
     try:
         return {key: str(worktree_port(key, name)) for key in config.port_bases()}
     except PortsUnknown as e:
+        from . import worktree_published
+
+        published = worktree_published.read(main_repo())
+        if published is not None and name not in published:
+            _err(f"✗ '{name}' isn't registered on your computer, and no box made it: it has no")
+            _err(f"  ports. Register it there: `fy worktree add {shlex.quote(name)}`.")
+            _err("  Just registered? This box may not see it for a second: try again.")
+            raise SystemExit(1)
         _err(f"✗ {e}")
         _err("  Run it from its own box, or recreate this one so it knows them:")
         _err("    fy box recreate   (prefixed WORKTREE=<its name> for a worktree's box)")
+        _err("  That helps only a registered worktree. If `fy worktree list` on your computer says")
+        _err("  this one isn't, register it there first:")
+        _err(f"    fy worktree add {shlex.quote(name)}")
         raise SystemExit(1)
 
 
@@ -270,14 +327,26 @@ def _pooled(name: str) -> dict[str, int]:
     """The pooled ports recorded for worktree ``name``: the host's record, or in a box what the
     host baked at create (:func:`worktree_ports`, baked with or without a pool). A box made by a
     foldyard without pools has nothing baked, and its worktrees keep their band. A box that doesn't
-    know ``name`` at all — a worktree added since — raises :class:`PortsUnknown`: its band port is
-    outside the pool, the failure the pool exists for."""
+    know ``name`` — a worktree added since, and not in the list your computer publishes
+    (:mod:`foldyard.worktree_published`) — raises :class:`PortsUnknown`: its band port is outside
+    the pool, the failure the pool exists for. Not for one a box made: it takes no pool port
+    and has no stack to publish one (:func:`up` refuses it), so it stays on its band."""
     if not config.in_box():
         return recorded_pool_ports().get(name, {})
     baked = _baked_ports()
     if baked is None:
         return {}
     if name not in baked:
+        from . import boxworktree, worktree_published  # lazy: only one the box wasn't told of
+
+        main = main_repo()
+        known = worktree_published.facts(main)  # one registered since this box was made
+        ports = known.ports.get(name) if known is not None else None
+        if ports is not None and all(key in ports for key in config.port_pools()):
+            return ports
+        registered = known is not None and name in known.names
+        if not registered and boxworktree.is_box_made(main, config.worktrees_root(main) / name):
+            return {}
         raise PortsUnknown(
             f"this box doesn't know '{name}''s ports: it was added after the box was made."
         )
@@ -396,6 +465,11 @@ def _docker_host(
     raise SystemExit(1)
 
 
+# `.git/config` is box-writable, and git blocks for good on a FIFO it includes: the pin runs on
+# every stack verb, so each git it asks is bounded.
+_PIN_FILEMODE_TIMEOUT = 10
+
+
 def pin_filemode(main: Path) -> None:
     """``core.fileMode=false`` in the MAIN checkout's ``.git/config`` — exec-bit churn on the
     shared mount must not read as a modification — written READ-FIRST, so the file is touched
@@ -408,17 +482,27 @@ def pin_filemode(main: Path) -> None:
     unchanged value — so an unconditional write made foldyard the file's most frequent writer and
     a lost update once left a consumer's config as the 25-byte ``[core] fileMode = false``
     (issue #6). ``--local`` on the read: an operator's global ``fileMode=false`` must not skip
-    the write the box side (no such global) still needs."""
-    got = subprocess.run(
-        ["git", "-C", str(main), "config", "--local", "--get", "core.fileMode"],
-        capture_output=True,
-        text=True,
-    )
-    if got.returncode == 0 and got.stdout.strip().lower() == "false":
-        return
-    subprocess.run(
-        ["git", "-C", str(main), "config", "core.fileMode", "false"], capture_output=True
-    )
+    the write the box side (no such global) still needs. A git that doesn't answer within
+    :data:`_PIN_FILEMODE_TIMEOUT` leaves the file as it is, and says so: no write unread."""
+    try:
+        got = subprocess.run(
+            ["git", "-C", str(main), "config", "--local", "--get", "core.fileMode"],
+            capture_output=True,
+            text=True,
+            timeout=_PIN_FILEMODE_TIMEOUT,
+        )
+        if got.returncode == 0 and got.stdout.strip().lower() == "false":
+            return
+        subprocess.run(
+            ["git", "-C", str(main), "config", "core.fileMode", "false"],
+            capture_output=True,
+            timeout=_PIN_FILEMODE_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        _err(
+            f"! git took over {_PIN_FILEMODE_TIMEOUT}s to read {main}/.git/config: core.fileMode "
+            "left as it is (does the config include a file that isn't one?)"
+        )
 
 
 def _context(
@@ -439,6 +523,7 @@ def _context(
         raise SystemExit(1)
     main = main_repo()
     wt_root = worktrees_root(main)
+    config.refuse_mount_conflict(main, wt_root)  # what the box mounts comes from this env
     dev_vm_rel = config.dev_vm_rel()
     prefix = config.project_prefix()
     pin_filemode(main)
@@ -613,9 +698,10 @@ def shellenv(no_machine: bool = False) -> int:
     # Recipe bodies relied on _common.sh's `set -euo pipefail` (they don't set it
     # themselves), so re-establish it here — the eval runs in the recipe's own shell.
     lines = ["set -euo pipefail", f"cd {shlex.quote(str(main))}"]
+    # The ports first: foldyard's own vars come after them, so none of its can be a port's.
+    lines += [f"export {k}={shlex.quote(v)}" for k, v in ports.items()]
     lines += [f"{k}={shlex.quote(v)}" for k, v in plain.items()]
     lines += [f"export {k}={shlex.quote(v)}" for k, v in exported.items()]
-    lines += [f"export {k}={shlex.quote(v)}" for k, v in ports.items()]
     lines += [f'export {k}="${{{k}:-{v}}}"' for k, v in derived.items()]
     lines.append("COMPOSE=(" + " ".join(shlex.quote(x) for x in compose) + ")")
     lines.append("dev_vm_banner() { command foldyard banner; }")
@@ -649,13 +735,14 @@ def banner() -> int:
 
 # ── the compose client's environment ────────────────────────────────────────────────
 
-# What the engine and compose clients may inherit from the operator's environment. They run
-# host-side over box-writable compose files, and `${VAR}` / a bare `environment: [VAR]` or build
+# What the engine and compose clients may inherit from the operator's environment. The compose
+# client gets this env in the guest (guestcompose sends it, less the names that only describe your
+# computer), over box-writable compose files, and `${VAR}` / a bare `environment: [VAR]` or build
 # `args: [VAR]` read the CLIENT's environment into a container the box can inspect — so never
 # `os.environ` (in the supervisor that holds host.env). Enough for the clients to run and honour
 # the operator's own client settings; foldyard's resolved vars are added on top. The engine
 # selection (DOCKER_HOST/CONTAINER_HOST/CONTAINER_CONNECTION) is load-bearing: the operator's own
-# engine choice must reach the clients (a preset DOCKER_HOST is used as the socket, as is).
+# engine choice must reach the engine calls made here (a preset DOCKER_HOST is used as is).
 _PASSTHROUGH = frozenset(
     {
         "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TERM", "COLORTERM", "NO_COLOR",
@@ -696,8 +783,8 @@ def _host_passthrough() -> dict[str, str]:
         if k in declared
         or ((k in _PASSTHROUGH or k.startswith(_PASSTHROUGH_PREFIXES)) and k not in secret)
     }
-    if not config.in_box():  # the client's auth file: see registrylogins
-        out[registrylogins.AUTH] = registrylogins.for_compose(declared)
+    if not config.in_box():  # no logins for an engine call made here: see registrylogins
+        out[registrylogins.AUTH] = str(registrylogins.no_logins_file())
     return out
 
 
@@ -733,11 +820,24 @@ def resolve(no_machine: bool = False, worktree: str | None = None) -> Context:
         compose += ["-f", str(p if p.is_absolute() else checkout / p)]
     for overlay in _compose_overlays(mode, base=checkout):
         compose += ["-f", overlay]
-    env = {**_host_passthrough(), **plain, **exported, **ports, **mode_env}
+    # podman-compose is Python, and its output is relayed through a pipe (guestcompose.stream_here),
+    # which it would block-buffer: `fy logs -f` would sit silent. Set here, in the env every
+    # compose call shares, not by the relay alone: compose interpolates its files from this env
+    # (`${PYTHONUNBUFFERED}`, a bare `environment:` entry), and a relayed `up` rendering them
+    # differently from the captured calls and the config-hash check would read as drift.
+    env = {
+        "PYTHONUNBUFFERED": "1",
+        **_host_passthrough(),
+        **ports,  # before foldyard's own: a port never overrides one of them
+        **plain,
+        **exported,
+        **mode_env,
+    }
     if not config.in_box():  # again, last: `[ports]` and the mode env can name anything
-        from . import registrylogins
+        from . import guestcompose, registrylogins
 
-        env[registrylogins.AUTH] = registrylogins.for_compose(config.compose_env())
+        env[registrylogins.AUTH] = str(registrylogins.no_logins_file())
+        guestcompose.say_ignored_settings()
     config.refuse_compose_provider(env.get("PODMAN_COMPOSE_PROVIDER", ""))
     return Context(
         main=main,
@@ -749,22 +849,48 @@ def resolve(no_machine: bool = False, worktree: str | None = None) -> Context:
     )
 
 
-# Compose subcommands that create containers or build images — where the client's host-side reads
-# (env_file, build contexts, include/extends files…) end up somewhere the box can see.
-_CREATES = frozenset({"up", "run", "create", "build"})
+# Compose subcommands that need your terminal, in the box: they attach it to a container
+# (`fy shell`'s `exec`), so they inherit stdio, as `fy box shell` does. On your computer `fy shell`
+# is the engine's `exec` instead (`_exec_service`). Every other verb is one a person watches
+# (`up`, `ps`, `down`, `logs -f`), and the compose files, the images and the containers are the
+# box's: its output is relayed a line at a time with its control sequences stripped
+# (`guestcompose.stream_here`), as the VM path relays it.
+_INTERACTIVE = frozenset({"exec", "run", "attach"})
+
+
+def _in_the_box(ctx: Context, args: list[str]) -> list[str]:
+    """``<engine> compose -f … <args>`` as an argv to run HERE, which is only ever in the box: the
+    client there already runs in the VM. On your computer every compose call goes to the guest
+    (:mod:`foldyard.guestcompose`), so this refuses to build one there rather than run a compose
+    client over the box's files on your computer."""
+    if not config.in_box():
+        raise RuntimeError("no compose client runs on your computer: it runs in the VM")
+    return [*ctx.compose, *args]
 
 
 def _compose_output(
     ctx: Context, args: list[str], *, timeout: float | None = None
 ) -> subprocess.CompletedProcess:
-    """A compose call whose output is captured as text: in the guest under ``[machine] compose =
-    "vm"`` (:mod:`foldyard.guestcompose`), else here. ``args`` follow the ``-f`` list (profile flags
-    first, where the caller wants them)."""
+    """A compose call whose output is captured as text: in the guest on your computer
+    (:mod:`foldyard.guestcompose`), here in the box. ``args`` follow the ``-f`` list (profile
+    flags first, where the caller wants them)."""
     from . import guestcompose
 
     if guestcompose.wanted():
         return guestcompose.compose(ctx, args, timeout=timeout)
-    return _run([*ctx.compose, *args], env=ctx.env, cwd=str(ctx.main), timeout=timeout)
+    return _run(_in_the_box(ctx, args), env=ctx.env, cwd=str(ctx.main), timeout=timeout)
+
+
+# One deadline over every compose call a posture reconcile makes: the box can make a compose file a
+# FIFO, and a client that never returns would hang `fy mode` or the TUI's reconcile worker for
+# good. Generous, since the `up` it bounds may pull. It bounds a hang, nothing more. The
+# supervisor's tick never runs the reconcile (a TTL expiry reports what the running stack still has
+# instead), since even a bounded one there would outlast devmode.HEARTBEAT_STALE_SECONDS and read
+# as a wedged supervisor.
+RECONCILE_TIMEOUT = 600.0
+# The orphan sweep after a successful `up` gets at least this long, whatever the `up` left of
+# RECONCILE_TIMEOUT: a pull can spend it all, and the sweep's render would get a tenth of a second.
+ORPHAN_SWEEP_BUDGET = 60.0
 
 
 def _compose_files(ctx: Context) -> list[str]:
@@ -780,14 +906,16 @@ def _where() -> str:
 
 
 def _shown(ctx: Context, args: list[str]) -> str:
-    """The echoed line for a compose call."""
-    return _where() + " ".join(shlex.quote(c) for c in [*ctx.compose, *args])
+    """The echoed line for a compose call, inert: its ``--profile`` names come from the compose
+    files, the box's (``shlex.quote`` keeps an escape sequence as it is)."""
+    from .term import printable
+
+    return _where() + printable(" ".join(shlex.quote(c) for c in [*ctx.compose, *args]))
 
 
 def _engine_output(ctx: Context, cmd: list[str], **kw) -> int:
-    """A build step (``podman build`` or ``tag``): in the guest under ``[machine] compose = "vm"``,
-    so the client packs the context from what the VM sees, else here. ``kw`` names where its output
-    goes."""
+    """A build step (``podman build`` or ``tag``): in the guest on your computer, so the client
+    packs the context from what the VM sees; here in the box. ``kw`` names where its output goes."""
     from . import guestcompose
 
     if guestcompose.wanted():
@@ -813,82 +941,43 @@ def _render_config(
     return doc if isinstance(doc, dict) else None
 
 
-def _escapes(
-    ctx: Context,
-    extra_profiles: list[str] | None = None,
-    *,
-    rendered: dict | None = None,
-    deadline: float | None = None,
-) -> list[str]:
-    """Why the compose client must not act on this stack: paths its compose files name outside
-    the checkout (see :mod:`foldyard.composeguard`). ``[]`` wherever the client runs in the VM
-    with nothing of the operator's to read: in the box, and under ``[machine] compose = "vm"``.
-    Fails closed: a config that won't render is a refusal too (compose would fail on it anyway)."""
-    from . import guestcompose
-
-    if config.in_box() or guestcompose.wanted():
-        return []
-    from . import composeguard
-
-    files = [Path(f) for f in _compose_files(ctx)]
-    if not files:
-        return []
-    project_dir = files[0].parent
-    roots = [Path(ctx.env["FOLDYARD_CHECKOUT"]), ctx.main]
-    problems = composeguard.raw_problems(files, project_dir, roots)
-    doc = rendered if rendered is not None else _render_config(ctx, extra_profiles, deadline)
-    if doc is None:
-        problems.append("the compose config didn't render, so its paths couldn't be checked")
-    else:
-        problems += composeguard.rendered_problems(doc, project_dir, roots, cwd=ctx.main)
-    return problems
-
-
-def _refusal(problems: list[str]) -> list[str]:
-    return [
-        "✗ refused: the compose files name paths outside the checkout. The compose client runs "
-        "on your computer, so it would read them there and hand their contents to containers "
-        "the box can see:",
-        *(f"    {p}" for p in problems),
-    ]
-
-
 def _compose(
     ctx: Context,
     args: list[str],
     *,
     extra_profiles: list[str] | None = None,
     rendered: dict | None = None,
+    stamps: bool = False,
 ) -> int:
     """Run `<engine> compose -f … [args]` with the resolved env, echoing the command (the
-    SPIKE 'thin and echoing' rule). Inherits stdio so exec/logs stay interactive.
-    ``extra_profiles`` unions extra profiles into the run (see ``_profile_flags``); ``rendered``
-    hands the path guard a render the caller already made."""
-    if (
-        args[:1]
-        and args[0] in _CREATES
-        and (problems := _escapes(ctx, extra_profiles, rendered=rendered))
-    ):
-        for line in _refusal(problems):
-            _err(line)
-        return 1
+    SPIKE 'thin and echoing' rule): in the guest on your computer, here in the box. Its output is
+    relayed (``guestcompose.stream``, ``stream_here``), except for the verbs that need your
+    terminal in the box (``_INTERACTIVE``), which inherit stdio. What is relayed is restyled by
+    what it says (``guestcompose.compose_style``: a colour per service prefix, the level words);
+    ``stamps``: its lines carry ``--timestamps``, shown in your time. ``extra_profiles`` unions
+    extra profiles into the run (see ``_profile_flags``); ``rendered`` is a render the caller
+    already made, which an ``up`` watches its dependencies by (:func:`_watch_for`)."""
     from . import guestcompose
 
     full = [*_profile_flags(ctx, extra_profiles), *args]
     _err(_shown(ctx, full))
     watch = _watch_for(ctx, args, rendered)
+    style = guestcompose.compose_style(stamps=stamps)
     if guestcompose.wanted():
         if watch is None:
-            return guestcompose.stream(ctx, full)
-        return _watching(watch, _err, lambda spawned: guestcompose.stream(ctx, full, spawned))
+            return guestcompose.stream(ctx, full, style=style)
+        return _watching(
+            watch, _err, lambda spawned: guestcompose.stream(ctx, full, spawned, style=style)
+        )
+    cmd, cwd = _in_the_box(ctx, full), str(ctx.main)
+    if args[:1] and args[0] in _INTERACTIVE:
+        return subprocess.run(cmd, env=ctx.env, cwd=cwd).returncode
     if watch is None:
-        return subprocess.run([*ctx.compose, *full], env=ctx.env, cwd=str(ctx.main)).returncode
+        return guestcompose.stream_here(cmd, ctx.env, cwd, style=style)
     return _watching(
         watch,
         _err,
-        lambda spawned: _wait_spawned(
-            _spawn_compose([*ctx.compose, *full], ctx.env, str(ctx.main)), spawned
-        ),
+        lambda spawned: guestcompose.stream_here(cmd, ctx.env, cwd, spawned, style=style),
     )
 
 
@@ -1021,19 +1110,6 @@ def _watch_for(ctx: Context, args: list[str], rendered: dict | None) -> _Depende
     return _DependencyWatch(ctx, depended)
 
 
-def _spawn_compose(cmd: list[str], env: dict, cwd: str) -> subprocess.Popen:
-    return subprocess.Popen(cmd, env=env, cwd=cwd, stdin=subprocess.DEVNULL, process_group=0)
-
-
-def _wait_spawned(proc: subprocess.Popen, spawned: Callable[[subprocess.Popen], None]) -> int:
-    spawned(proc)
-    try:
-        return proc.wait()
-    except BaseException:  # its own process group: an interrupt here doesn't reach it
-        _stop_group(proc)
-        raise
-
-
 def _stop_group(proc: subprocess.Popen) -> None:
     devmode.stop_group(proc)
 
@@ -1058,7 +1134,9 @@ def _watching(
         done.set()
     if not watch.stuck or rc == 0:  # finished as the watch tripped: not a hang
         return rc
-    names = ", ".join(watch.depended[s] for s in watch.stuck)
+    from .term import printable  # a container name is the render's: the box's to choose
+
+    names = printable(", ".join(watch.depended[s] for s in watch.stuck))
     emit(
         f"✗ compose was waiting for {names}, which has no container ({int(watch.grace)}s with "
         "nothing changing), so fy stopped it: podman-compose waits for a missing dependency "
@@ -1078,52 +1156,6 @@ def _redact_build_args(cmd: list[str]) -> list[str]:
         if tok == "--build-arg" and "=" in cmd[i + 1]:
             shown[i + 1] = cmd[i + 1].split("=", 1)[0] + "=<redacted>"
     return shown
-
-
-# How often a running podman build says it is still going. Its output goes to the build log, not
-# the terminal, so without this a cold build is minutes of silence that reads as a hang.
-_BUILD_HEARTBEAT = 30.0
-
-
-def _mmss(seconds: float) -> str:
-    m, s = divmod(int(seconds), 60)
-    return f"{m}:{s:02d}"
-
-
-def _await_builds(futures: dict[Future, str], log_path: Path) -> list[tuple[str, int]]:
-    """Wait for every build, returning the failed ones as (service, exit code). Every
-    `_BUILD_HEARTBEAT` seconds with nothing finished it prints one line naming what is still
-    building and whether the log grew since the last line — "no new output" is how a build that
-    really is stuck shows itself."""
-    start = time.monotonic()
-    seen = 0
-    failures: list[tuple[str, int]] = []
-    pending = set(futures)
-    while pending:
-        done, pending = wait(pending, timeout=_BUILD_HEARTBEAT, return_when=FIRST_COMPLETED)
-        failures += [r for f in done if (r := f.result())[1]]
-        if done or not pending:
-            continue
-        try:
-            size = log_path.stat().st_size
-        except OSError:
-            size = seen
-        new = size - seen
-        grew = (
-            "no new output"
-            if new <= 0
-            else f"log +{new} B"
-            if new < 1024
-            else f"log +{new // 1024} KB"
-        )
-        seen = size
-        running = ", ".join(sorted(futures[f] for f in pending))
-        finished = len(futures) - len(pending)
-        _err(
-            f"… still building {running} — {finished}/{len(futures)} done, "
-            f"{_mmss(time.monotonic() - start)} elapsed ({grew})"
-        )
-    return failures
 
 
 def _podman_build(
@@ -1155,20 +1187,20 @@ def _podman_build(
     previous `<project>_<service>` images — for `up` to remove once containers have moved off
     them (see ``_remove_superseded``).
     """
+    from .term import printable
+
     cfg = _compose_output(ctx, [*_profile_flags(ctx, extra_profiles), "config"])
     if cfg.returncode != 0:
-        _err(cfg.stderr.strip())
+        from . import guestcompose
+
+        for line in cfg.stderr.strip().splitlines():  # the compose client's: the box can shape it
+            guestcompose.show(line)
         return cfg.returncode
     # podman-compose emits normalized YAML (unlike docker-compose's `--format json`). PyYAML is a
     # podman-compose dependency, imported only on the build path so the regular CLI stays light.
     import yaml
 
     rendered = yaml.safe_load(cfg.stdout) or {}
-    # Checked before any `podman build`: the build packs its context from the host.
-    if problems := _escapes(ctx, extra_profiles, rendered=rendered):
-        for line in _refusal(problems):
-            _err(line)
-        return 1
     configured_services = rendered.get("services", {})
     requested = set(services or [])
     missing = requested - configured_services.keys()
@@ -1187,12 +1219,12 @@ def _podman_build(
     ]
     if not to_build:
         return 0
-    # Build output goes to a per-stack log, not the terminal — a warm `fy up` used to scroll
-    # hundreds of layer/apt lines past the summaries that matter. The echoed `+ <engine> build …`
-    # lines stay (the "thin and echoing" rule), and a failure prints the log tail + path.
-    log_path = config.state_dir() / f"build-{project}.log"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    _err(f"▶ build output → {log_path} (tail -f to watch; shown here only on failure)")
+    # Build output goes to a per-stack log, not the terminal (buildlog.BuildLog) — a warm `fy up`
+    # used to scroll hundreds of layer/apt lines past the summaries that matter. The echoed
+    # `+ <engine> build …` lines stay (the "thin and echoing" rule), and a failure prints the log
+    # tail + path.
+    build_log = buildlog.open_build_log(f"build-{project}")
+    log_path = build_log.path
 
     def image_for(name: str, svc: dict) -> str:
         return svc.get("image") or f"{project}_{name}"
@@ -1233,7 +1265,8 @@ def _podman_build(
         for cname, cpath in extra_ctx.items():
             cmd += ["--build-context", f"{cname}={cpath}"]
         cmd.append(context)
-        echoed = _where() + " ".join(shlex.quote(c) for c in _redact_build_args(cmd))
+        # Inert: the render's contexts, targets and args are the compose files', the box's.
+        echoed = _where() + printable(" ".join(shlex.quote(c) for c in _redact_build_args(cmd)))
         _err(echoed)
         log.write(echoed + "\n")
         log.flush()  # the subprocess writes to the fd directly — keep ordering
@@ -1245,7 +1278,7 @@ def _podman_build(
             for alias_name, alias_svc in group[1:]:
                 alias = image_for(alias_name, alias_svc)
                 tag_cmd = [engine, "tag", image, alias]
-                tag_echoed = _where() + " ".join(shlex.quote(c) for c in tag_cmd)
+                tag_echoed = _where() + printable(" ".join(shlex.quote(c) for c in tag_cmd))
                 _err(tag_echoed)
                 log.write(tag_echoed + "\n")
                 log.flush()
@@ -1259,25 +1292,31 @@ def _podman_build(
     images = {image_for(name, svc) for name, svc in to_build}
     before = {image: _image_id(engine, image, ctx.env) for image in images}
 
-    with log_path.open("w") as log:
-        # Match podman-compose 1.6's build semantics: independent specs build concurrently. Services
-        # with an identical normalized build mapping share one build and receive alias tags above.
-        groups: dict[str, list[tuple[str, dict]]] = {}
-        for name, svc in to_build:
-            key = json.dumps([svc["build"], platform_for(svc)], sort_keys=True)
-            groups.setdefault(key, []).append((name, svc))
-        with ThreadPoolExecutor(max_workers=len(groups)) as pool:
-            futures = {pool.submit(build_one, g, log): g[0][0] for g in groups.values()}
-            failures = _await_builds(futures, log_path)
+    try:
+        # Each line the builds print reaches the log cleaned and stamped (buildlog.BuildLog.line).
+        with build_log.pipe() as log:
+            # Match podman-compose 1.6's build semantics: independent specs build concurrently.
+            # Services with an identical normalized build mapping share one build and receive
+            # alias tags above.
+            groups: dict[str, list[tuple[str, dict]]] = {}
+            for name, svc in to_build:
+                key = json.dumps([svc["build"], platform_for(svc)], sort_keys=True)
+                groups.setdefault(key, []).append((name, svc))
+            with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+                futures = {pool.submit(build_one, g, log): g[0][0] for g in groups.values()}
+                failures = (
+                    buildlog._await_builds(futures, log_path)
+                    if not build_log.live
+                    else [r for f in futures if (r := f.result())[1]]
+                )
         if failures:
-            log.flush()
             failed = ", ".join(f"{name} (exit {rc})" for name, rc in failures)
-            _err(f"✗ build failed for {failed} — last 25 log lines:")
-            for line in log_path.read_text().splitlines()[-25:]:
-                _err("  " + line)
-            _err(f"  full log: cat {log_path}")
+            build_log.failed(f"✗ build failed for {failed}")
             _say_registry_logins()
             return failures[0][1]
+        build_log.said(0, "stack build")
+    finally:
+        build_log.close()
     if superseded is not None:
         after = {image: _image_id(engine, image, ctx.env) for image in images}
         superseded += sorted(
@@ -1368,6 +1407,14 @@ def up() -> int:
     from . import preflight
 
     preflight.check_or_abort("fy up")
+    if config.in_box():  # before resolve(): a worktree made in a box has no stack to resolve
+        from . import boxworktree
+
+        main = main_repo()
+        if boxworktree.refuse_stack(main, _active_worktree(config.worktrees_root(main)), "fy up"):
+            return 1
+    # Read before the mode is: a lapse recorded during this run was rendered without, so it stays.
+    lapse = devmode.stack_lapse()
     ctx = resolve()  # ensures the machine (so it's up even when there's no stack to start)
     _print_banner(ctx.env)
     # A successful `fy up` always restores the host-side half of the machine lifecycle, including
@@ -1399,7 +1446,10 @@ def up() -> int:
     # of leaving them on the old identity/env. No extras → plain COMPOSE_PROFILES behaviour.
     extra = _running_extra_profiles(ctx)
     if extra:
-        print(f"▶ including running profile(s): {','.join(extra)}")
+        from .term import printable  # profile names are the compose files': the box's
+
+        print(f"▶ including running profile(s): {printable(','.join(extra))}")
+    dropped = _dropped_mode_services(ctx)  # removed once the up has recreated their dependents
     # external_network consumer: compose declares `{project}_default` external, so it never
     # creates (or removes) it — foldyard does, before the first thing tries to attach.
     if config.external_network():
@@ -1426,6 +1476,17 @@ def up() -> int:
             _say_registry_logins()
     if rc != 0:
         return rc
+    # Only now that the up has recreated their dependents (an app on the old posture still points
+    # at the emulator): the services only a level that's off wanted. A skipped removal is said.
+    sweep = (
+        _remove_orphan_containers(ctx, _err, extra_profiles=extra, only=dropped)
+        if dropped
+        else None
+    )
+    # What a lapse left is gone, so its doctor row goes with it: not when the removal was skipped,
+    # nor when which services only a level wanted couldn't be told.
+    if dropped is not None and sweep is None:
+        devmode.clear_stack_lapse(lapse)
     # Containers are on the new images now; the ones the build replaced can go.
     _remove_superseded(ctx, superseded)
     # Dump-browse only: the Auth0 sim container rsyncs the read-only-mounted harness
@@ -1439,7 +1500,9 @@ def up() -> int:
     if devmode.read()["mode"].get("auth0") == "sim":
         sim = f"{ctx.project}-{config.auth0_sim_container()}"
         print(f"▶ bouncing the Auth0 sim ({sim}) so it re-syncs the harness + re-seeds the dump…")
-        subprocess.run([config.engine(), "restart", sim], env=ctx.env, cwd=str(ctx.main))
+        from . import guestcompose
+
+        guestcompose.stream_here([config.engine(), "restart", sim], ctx.env, str(ctx.main))
     _compose(ctx, ["ps"])  # published host ports are shown here (project/consumer-specific)
     print(f"✓ stack '{ctx.project}' is up (app service: {ctx.app}; published ports above).")
     print("  follow logs: foldyard logs    stop: foldyard down")
@@ -1512,62 +1575,55 @@ def _engine_says(proc: subprocess.CompletedProcess) -> str:
 
 
 def _remove_orphan_containers(
-    ctx: Context, emit: Callable[[str], None], extra_profiles: list[str] | None = None
-) -> None:
-    """Remove this project's containers whose compose SERVICE is no longer in the rendered
-    config — the targeted replacement for handing ``--remove-orphans`` to the reconcile's
-    ``up``. The bundled podman-compose (1.6.0) implements ``up --remove-orphans`` by running
-    an internal ``down`` that INHERITS the flag, and that down's orphan branch stops and
-    removes EVERY container labelled with the project — service scoping ignored — then the
-    up re-creates only the changed subset. One ``fy mode gcp=sa→user`` flip removed a whole
-    running dev stack that way (2026-08-05). So foldyard computes orphans itself: render the
-    current config's service list, list the project's containers, and remove exactly those
-    whose service label left the config (e.g. the metadata emulator after leaving the gcp
-    rungs). Fail-safe in every direction — a failed render/probe, an empty service list, or
-    a container with no service label all mean "remove nothing" (stale-but-running beats
-    swept-by-accident); named volumes are never touched."""
+    ctx: Context,
+    emit: Callable[[str], None],
+    extra_profiles: list[str] | None = None,
+    deadline: float | None = None,
+    only: set[str] | None = None,
+) -> str | None:
+    """Remove this project's containers whose compose SERVICE is no longer in the rendered config
+    (of the services in ``only``, when given: ``fy up`` removes just what a level wanted,
+    :func:`_dropped_mode_services`) — the targeted replacement for handing ``--remove-orphans``
+    to the reconcile's ``up``. The bundled podman-compose (1.6.0) implements ``up
+    --remove-orphans`` by running an internal ``down`` that INHERITS the flag, and that down's
+    orphan branch stops and removes EVERY container labelled with the project — service scoping
+    ignored — then the up re-creates only the changed subset. One ``fy mode gcp=sa→user`` flip
+    removed a whole running dev stack that way (2026-08-05). So foldyard computes orphans
+    itself: render the current config's service list, list the project's containers, and remove
+    exactly those whose service label left the config (e.g. the metadata emulator after leaving
+    the gcp rungs). Fail-safe in every direction — a failed render/probe, an empty service list,
+    or a container with no service label all mean "remove nothing" (stale-but-running beats
+    swept-by-accident); named volumes are never touched. Returns why the sweep was skipped (and
+    says so through ``emit``), or None when it ran."""
+
+    def skipped(why: str) -> str:
+        emit(f"⚠ removing containers whose service left the rendered config skipped: {why}")
+        return why
+
     try:
         rendered = _compose_output(
-            ctx, [*_profile_flags(ctx, extra_profiles), "config", "--services"]
+            ctx,
+            [*_profile_flags(ctx, extra_profiles), "config", "--services"],
+            timeout=_left(deadline),
         )
         services = {s.strip() for s in rendered.stdout.splitlines() if s.strip()}
-        if rendered.returncode != 0 or not services:
-            return
-        ps = _run(
-            [
-                config.engine(),
-                "ps",
-                "-a",
-                "--filter",
-                f"label=com.docker.compose.project={ctx.project}",
-                "--format",
-                "{{.ID}}",
-            ],
-            env=ctx.env,
-        )
-        ids = [i.strip() for i in ps.stdout.splitlines() if i.strip()]
-        if ps.returncode != 0 or not ids:
-            return
-        insp = _run(
-            [
-                config.engine(),
-                "inspect",
-                "--format",
-                '{{.Id}} {{index .Config.Labels "com.docker.compose.service"}}',
-                *ids,
-            ],
-            env=ctx.env,
-        )
-        if insp.returncode != 0:
-            return
-        orphans = []
-        for line in insp.stdout.splitlines():
-            cid, _, service = line.strip().partition(" ")
-            if cid and service and service != "<no value>" and service not in services:
-                orphans.append((cid, service))
+        if rendered.returncode != 0:
+            return skipped(f"the service list didn't render (compose exited {rendered.returncode})")
+        if not services:
+            return skipped("the service list rendered empty")
+        listed = _project_services(ctx, stopped=True)
+        if listed is None:
+            return skipped("the engine couldn't list the project's containers")
+        orphans = [
+            (cid, svc)
+            for cid, svc in listed
+            if svc and svc not in services and (only is None or svc in only)
+        ]
         if not orphans:
-            return
-        names = ", ".join(s for _, s in orphans)
+            return None
+        from .term import printable  # the service label is anyone's on the engine: the box's too
+
+        names = ", ".join(printable(s) for _, s in orphans)
         emit(
             f"▶ removing {len(orphans)} container(s) whose service left the rendered config "
             f"({names}); named volumes are kept…"
@@ -1575,15 +1631,19 @@ def _remove_orphan_containers(
         # No `--depend`: a live container that still `--requires` an orphan would go with it,
         # after `up`, with nothing to recreate it. A refusal leaves the orphan, and says so.
         cmd = [config.engine(), "rm", "-f"] + [cid for cid, _ in orphans]
-        emit("+ " + " ".join(cmd))
+        emit("+ " + printable(" ".join(cmd)))
         rm = _run(cmd, env=ctx.env)
         if rm.returncode != 0:
             emit(
                 f"⚠ the engine refused to remove some of them (exit {rm.returncode}), so they "
                 f"stay: {_engine_says(rm)}"
             )
-    except Exception:
-        return  # best-effort: an orphan left running is recoverable, a bad sweep is not
+            return f"the engine refused to remove {names}"
+    except subprocess.TimeoutExpired as e:
+        return skipped(f"compose didn't answer within {int(e.timeout)}s")
+    except Exception as e:  # best-effort: an orphan left running is recoverable, a bad sweep not
+        return skipped(f"{type(e).__name__}: {e}")
+    return None
 
 
 def _stranded_dependents(
@@ -1638,7 +1698,7 @@ def _remove_stranded_dependents(
     them as missing and creates them. Typical trigger: a stopped stack (VM restart) brought up
     after a posture change. podman-compose only; fail-safe — any probe that can't answer
     removes nothing. Named volumes are never touched. ``rendered`` is the caller's render,
-    shared with the path guard so the sweep adds no host-side parse of the compose files.
+    shared with ``up``'s dependency watch so the sweep asks for no render of its own.
     False means ``up`` must not run: the removal was refused, or would take a container with it
     that compose won't recreate."""
     emit = emit or _err
@@ -1850,7 +1910,9 @@ def reconcile_posture(
     The ``up`` also spans every profile that currently has RUNNING services (see
     ``_running_extra_profiles``), so profile-gated services a developer started outside the mode
     system — e.g. the ``data`` workers from ``just data-up`` — are re-rendered into the new
-    posture instead of silently keeping the old identity/env. Host-only and best-effort: any
+    posture instead of silently keeping the old identity/env. Not a profile only a level adds:
+    the emulator of a level just left is out of the render, so the sweep removes it, after the
+    up recreated what pointed at it. Host-only and best-effort: any
     environment hiccup is swallowed so it never breaks ``fy mode`` — but a compose run that
     actually FAILED returns False so callers (the TUI) can say so instead of claiming success.
 
@@ -1858,6 +1920,8 @@ def reconcile_posture(
     into its log pane — CRUCIAL because the compose subprocess is CAPTURED (not inherited): a raw
     `docker compose` writes to the terminal's real fds, which a Textual app can't redirect, so its
     output bled over the TUI. Capturing + sinking keeps the TUI clean (a spinner shows instead)."""
+    from .term import printable  # the running profiles' names are the compose files': the box's
+
     emit = sink or _err
     if prev_posture == new_posture or config.in_box():
         return True
@@ -1865,12 +1929,14 @@ def reconcile_posture(
     new_profiles = new_posture["env"].get("COMPOSE_PROFILES", "")
     overlays = ", ".join(o.rsplit("/", 1)[-1] for o in new_posture["overlays"]) or "none"
     posture = f"profiles {prev_profiles or 'none'} → {new_profiles or 'none'}, overlays {overlays}"
+    deadline = time.monotonic() + RECONCILE_TIMEOUT
     try:
         ctx_mgr = config.using(cfg) if cfg is not None else nullcontext()
         with ctx_mgr:
             # Cheap, subprocess-free skip for stack-less consumers under the bound config.
             if not config.has_compose_stack():
                 return True
+            lapse = devmode.stack_lapse()  # before the mode is read: see clear_stack_lapse
             ctx = resolve(no_machine=True, worktree=cfg.worktree if cfg is not None else None)
             from .plugins import registry
 
@@ -1883,7 +1949,7 @@ def reconcile_posture(
                 # guardrail (2): never START the stack on a posture change — but DO converge the
                 # declared posture services: they are exactly what the flip is asking for (see
                 # _reconcile_posture_services).
-                ok = _reconcile_posture_services(ctx, mode, managed, emit)
+                ok = _reconcile_posture_services(ctx, mode, managed, emit, deadline)
                 _host_log(
                     f"stack {ctx.project} down — the mode applies on next `fy up` ({posture})"
                     + ("" if ok else "; posture services FAILED to converge")
@@ -1896,21 +1962,26 @@ def reconcile_posture(
                 ctx.env["FOLDYARD_CHECKOUT"],
                 ctx.env.get("HERE") or config.dev_vm_rel(),
             )
-            extra = _running_extra_profiles(ctx)
+            extra = _running_extra_profiles(ctx, deadline)
             emit(
                 f"▶ mode changed — reconciling stack "
                 f"({prev_profiles or 'none'} → {new_profiles or 'none'}"
-                + (f", keeping running: {','.join(extra)}" if extra else "")
+                + (f", keeping running: {printable(','.join(extra))}" if extra else "")
                 + f") for {ctx.project}…"
             )
             # The reconcile `up` is as blind to another provider's containers as `fy up` is —
             # sweep them first or it dies on name conflicts (e.g. a stack predating the
             # bundled-podman-compose switch).
             _reconcile_foreign_containers(ctx, emit)
-            rendered = _render_config(ctx, extra)
+            rendered = _render_config(ctx, extra, deadline)
             if _remove_stranded_dependents(ctx, rendered, emit, extra):
                 rc = _compose_captured(
-                    ctx, ["up", "-d"], emit, extra_profiles=extra, rendered=rendered
+                    ctx,
+                    ["up", "-d"],
+                    emit,
+                    extra_profiles=extra,
+                    rendered=rendered,
+                    deadline=deadline,
                 )
             else:
                 rc = 1
@@ -1926,12 +1997,38 @@ def reconcile_posture(
                 return False
             # Only after a SUCCESSFUL up: reap containers whose service left the new
             # posture's config (dropped profile/overlay). A failed up keeps everything.
-            _remove_orphan_containers(ctx, emit, extra_profiles=extra)
+            sweep_deadline = max(deadline, time.monotonic() + ORPHAN_SWEEP_BUDGET)
+            sweep = _remove_orphan_containers(
+                ctx, emit, extra_profiles=extra, deadline=sweep_deadline
+            )
             _host_log(
                 f"stack {ctx.project} reconciled ({posture}"
-                + (f", keeping running: {','.join(extra)}" if extra else "")
+                + (f", keeping running: {printable(','.join(extra))}" if extra else "")
                 + ")"
+                + (f"; removing containers whose service left it skipped: {sweep}" if sweep else "")
             )
+            # The whole stack is on the mode as it is now, a lapsed level's change included, so
+            # a lapse the supervisor recorded is behind it — unless something was left in place.
+            if sweep is None:
+                devmode.clear_stack_lapse(lapse)
+    except subprocess.TimeoutExpired:  # a client stuck (a FIFO the box planted): never success
+        emit(
+            f"✗ stack mode reconcile skipped: compose didn't answer within "
+            f"{int(RECONCILE_TIMEOUT)}s — the stack may still be on the OLD mode; `fy up` "
+            "re-renders"
+        )
+        _host_log(
+            f"stack reconcile skipped: compose didn't answer within {int(RECONCILE_TIMEOUT)}s "
+            f"({posture})"
+        )
+        return False
+    # A refusal meant for a verb (a staging that can't be done safely, a worktree gone) mustn't
+    # end the caller (the TUI's reconcile worker, or a mode write that already landed); nothing
+    # was reconciled, so it isn't reported as done.
+    except SystemExit as e:
+        emit(f"✗ stack mode reconcile skipped: {e}")
+        _host_log(f"stack reconcile skipped: {e} ({posture})")
+        return False
     except Exception as e:  # never let a reconcile hiccup break the mode write
         emit(f"⚠ stack mode reconcile skipped: {e}")
         _host_log(f"stack reconcile skipped: {e} ({posture})")
@@ -1953,44 +2050,36 @@ def _running_managed_containers(ctx: Context, services: set[str]) -> list[tuple[
     if not services:
         return []
     try:
-        ps = _run(
-            [
-                config.engine(),
-                "ps",
-                "--filter",
-                f"label=com.docker.compose.project={ctx.project}",
-                "--format",
-                "{{.ID}}",
-            ],
-            env=ctx.env,
-        )
-        ids = [i.strip() for i in ps.stdout.splitlines() if i.strip()]
-        if ps.returncode != 0 or not ids:
-            return []
-        insp = _run(
-            [
-                config.engine(),
-                "inspect",
-                "--format",
-                '{{.Id}} {{index .Config.Labels "com.docker.compose.service"}}',
-                *ids,
-            ],
-            env=ctx.env,
-        )
-        if insp.returncode != 0:
-            return []
-        out = []
-        for line in insp.stdout.splitlines():
-            cid, _, service = line.strip().partition(" ")
-            if cid and service in services:
-                out.append((cid, service))
-        return out
+        listed = _project_services(ctx, stopped=False)
+        return [(cid, svc) for cid, svc in listed or [] if svc in services]
     except Exception:
         return []
 
 
+def _project_services(ctx: Context, *, stopped: bool) -> list[tuple[str, str]] | None:
+    """``(container id, compose service label)`` for the project's containers, running ones only
+    unless ``stopped``; ``""`` for no label. None when ``ps`` fails; output that isn't the JSON
+    expected raises, which both callers read as "remove nothing". Read as JSON, never one
+    ``--format`` line per container: anyone on the engine (the box too) sets a label to anything,
+    and a service label holding a newline started a line of its own, whose first word reached
+    ``rm -f`` as a container id. Only the engine's own ``Id`` is ever acted on."""
+    cmd = [config.engine(), "ps", *(["-a"] if stopped else [])]
+    cmd += ["--filter", f"label=com.docker.compose.project={ctx.project}", "--format", "json"]
+    ps = _run(cmd, env=ctx.env)
+    if ps.returncode != 0:
+        return None
+    return [
+        (c["Id"], (c.get("Labels") or {}).get("com.docker.compose.service", ""))
+        for c in json.loads(ps.stdout or "[]")
+    ]
+
+
 def _reconcile_posture_services(
-    ctx: Context, mode: dict, managed: dict[str, bool], emit: Callable[[str], None]
+    ctx: Context,
+    mode: dict,
+    managed: dict[str, bool],
+    emit: Callable[[str], None],
+    deadline: float | None = None,
 ) -> bool:
     """Converge ONLY the plugin-declared posture services while the stack is down.
 
@@ -2027,7 +2116,7 @@ def _reconcile_posture_services(
         f"▶ stack is down — starting the service(s) the mode depends on "
         f"({', '.join(wanted)}) for {ctx.project}…"
     )
-    rc = _compose_captured(ctx, ["up", "-d", *wanted], emit)
+    rc = _compose_captured(ctx, ["up", "-d", *wanted], emit, deadline=deadline)
     if rc != 0:
         emit(f"✗ mode service start failed (compose exited {rc}) — check above, then `fy up`")
         return False
@@ -2086,36 +2175,90 @@ def _running_extra_profiles(
     took a running one for departed. Each service's profiles come from the ``-f`` files
     themselves (:func:`_service_profiles`), not ``config --profiles``: the bundled podman-compose
     has no such flag, so discovery always came back empty there (#33). Fully generic, no profile
-    names baked in. Best-effort: [] on any error (the reconcile then covers just the derived set,
-    as before). ``deadline`` bounds the probe (the heal's); ``also`` names services to span as if
-    running — the crashed ones the heal brings back."""
+    names baked in. Not a profile a level adds (:func:`_mode_owned`: the metadata emulator's
+    ``metadata``) that no level enables now: a service only in those runs because a level wanted
+    it, so it leaves the render and is removed after the run (:func:`_dropped_mode_services`).
+    Best-effort: [] on any error (the reconcile then covers just the derived set, as before).
+    ``deadline`` bounds the probe (the heal's); ``also`` names services to span as if running —
+    the crashed ones the heal brings back."""
     try:
         running = (_running_services(ctx, deadline) or set()) | set(also)
         if not running:
             return []
         profiles = _service_profiles(ctx, timeout=_left(deadline))
-        enabled = {p for p in (ctx.env.get("COMPOSE_PROFILES") or "").split(",") if p}
+        enabled = set(_profile_list(ctx.env.get("COMPOSE_PROFILES")))
+        owned = _mode_owned(ctx) or frozenset()  # can't say: every running profile stays
         extra: list[str] = []
         # As FEW profiles as enable every running service: an unscoped reconcile `up` starts every
         # service of each profile it names. Single-profile services go first — they leave no
-        # choice — so a multi-profile one reuses theirs before adding its own first profile.
+        # choice — so a multi-profile one reuses theirs before adding its own first profile. A
+        # profile only a level adds is never one of yours to keep (see _dropped_mode_services).
         gated = sorted(
             ((profiles[s], s) for s in running if profiles.get(s)), key=lambda x: (len(x[0]), x[1])
         )
         for service_profiles, _ in gated:
-            if not enabled.intersection(service_profiles):
-                enabled.add(service_profiles[0])
-                extra.append(service_profiles[0])
+            if enabled.intersection(service_profiles):
+                continue
+            yours = [p for p in service_profiles if p not in owned]
+            if yours:
+                enabled.add(yours[0])
+                extra.append(yours[0])
         return sorted(extra)
     except Exception:
         return []
+
+
+def _profile_list(value: str | None) -> list[str]:
+    """A ``COMPOSE_PROFILES`` value's profiles."""
+    return [p for p in (value or "").split(",") if p]
+
+
+def _mode_owned(ctx: Context) -> frozenset[str] | None:
+    """The profiles a level adds (``Registry.compose_profiles``) that are off now: neither one
+    the levels on now derive nor one ``ctx`` enables. Both, since an exported ``COMPOSE_PROFILES``
+    wins in ``ctx`` (``COMPOSE_PROFILES=data fy up``) and mustn't make the emulator gcp=sa wants
+    read as one only a level that's off wanted. None when they can't be had."""
+    try:
+        posture = devmode.derive_env(devmode.read()["mode"]).get("COMPOSE_PROFILES")
+        on = {*_profile_list(posture), *_profile_list(ctx.env.get("COMPOSE_PROFILES"))}
+        return devmode.registry().compose_profiles() - on
+    except Exception:
+        return None
+
+
+def _dropped_mode_services(
+    ctx: Context, deadline: float | None = None, running: set[str] | None = None
+) -> set[str] | None:
+    """Running services that run only because a level wanted them: every profile they're in is one
+    a level adds (the metadata emulator's ``metadata``, the Cloud SQL proxy's ``cloudsql``) and
+    none of those is on now (:func:`_mode_owned`). Re-rendering leaves them out
+    (:func:`_running_extra_profiles`), and the run that recreates their dependents removes them
+    afterwards, so no container is left pointing at a host that's gone (``fy up``; the mode
+    change's reconcile does it with its wider sweep). A service also in one of your own profiles
+    (``data``) stays. ``running``: the running services when the caller has them (`fy state`),
+    instead of asking compose. None when it can't say (the engine, the files or the plugins
+    didn't answer): nothing is removed, and `fy up` doesn't count the stack as in line."""
+    try:
+        if running is None:
+            running = _running_services(ctx, deadline)
+        if not running:
+            return None if running is None else set()
+        owned = _mode_owned(ctx)
+        if not owned:
+            return None if owned is None else set()
+        profiles = _service_profiles(ctx, timeout=_left(deadline))
+        return {s for s in running if profiles.get(s) and set(profiles[s]) <= owned}
+    except Exception:
+        return None
 
 
 def _service_profiles(ctx: Context, timeout: float | None = None) -> dict[str, list[str]]:
     """Service → its ``profiles``, merged across the ``-f`` files in order the way compose
     merges them: a later file's list APPENDS (podman-compose's list merge, compose-spec's rule for
     sequences), de-duplicated in order. Raises on an unreadable file — callers are best-effort.
-    PyYAML rides in with the bundled podman-compose; imported here only, off the hot path."""
+    Each file is parsed in the guest on your computer (the bytes are the box's, and so is any link
+    to them), here in the box. PyYAML rides in with the bundled podman-compose; imported here only,
+    off the hot path."""
     import yaml
 
     from . import guestcompose
@@ -2134,7 +2277,9 @@ def _service_profiles(ctx: Context, timeout: float | None = None) -> dict[str, l
         return out
     for f in files:
         path = Path(f) if Path(f).is_absolute() else ctx.main / f
-        services = (yaml.safe_load(path.read_text()) or {}).get("services") or {}
+        # In the checkout, so the box's: a FIFO or a device there is refused (OSError), not read.
+        text = mountwrite.read_regular(path, limit=mountwrite.TEXT_LIMIT).decode()
+        services = (yaml.safe_load(text) or {}).get("services") or {}
         for name, spec in services.items():
             if isinstance(spec, dict) and spec.get("profiles"):
                 merged = [*out.get(name, []), *(str(p) for p in spec["profiles"])]
@@ -2190,8 +2335,6 @@ def recreate_services(
         wanted = [s for s in wanted if s in rendered]
         if not wanted:
             return False, f"{', '.join(unrendered)} not in the rendered config — nothing recreated"
-        if problems := _escapes(ctx, extra, deadline=deadline):
-            return False, _refusal(problems)[0] + " " + "; ".join(problems)
         args = [
             *_profile_flags(ctx, extra),
             *["up", "-d", "--no-build", "--force-recreate", "--no-deps", *wanted],
@@ -2199,8 +2342,10 @@ def recreate_services(
         _err(_shown(ctx, args))
         proc = _compose_output(ctx, args, timeout=_left(deadline))
         if proc.returncode != 0:
+            from .term import printable  # the client's last word, which the box can shape
+
             lines = (proc.stderr.strip() or proc.stdout.strip()).splitlines()
-            return False, (lines[-1] if lines else f"compose exited {proc.returncode}")
+            return False, (printable(lines[-1]) if lines else f"compose exited {proc.returncode}")
         named = [f"{s} (had crashed)" if s in crashed else s for s in wanted]
         return (not unrendered), f"recreated {', '.join(named)}" + (
             f"; not running, left alone: {', '.join(idle)}" if idle else ""
@@ -2288,39 +2433,54 @@ def _compose_captured(
     emit: Callable[[str], None],
     extra_profiles: list[str] | None = None,
     rendered: dict | None = None,
+    deadline: float | None = None,
 ) -> int:
     """Like ``_compose`` but never inherits the terminal fds: output is STREAMED line-by-line
     through ``emit`` (stderr merged into stdout, via devmode.run_stream) and the exit code is
     returned. Used by the posture reconcile so a TUI-driven `fy mode` toggle doesn't bleed raw
     compose output over the Textual UI (inherited fds bypass any Python-level stdout/stderr
     redirect — capturing is the only fix), and so the log pane fills LIVE during a slow recreate
-    instead of all at once at the end."""
-    if (
-        args[:1]
-        and args[0] in _CREATES
-        and (problems := _escapes(ctx, extra_profiles, rendered=rendered))
-    ):
-        for line in _refusal(problems):
-            emit(line)
-        return 1
+    instead of all at once at the end. ``deadline`` bounds the run (killed at it: a non-zero
+    exit). In the guest on your computer, here in the box."""
     from . import guestcompose
 
+    timeout = devmode.STREAM_TIMEOUT if deadline is None else _left(deadline) or 0.1
     full = [*_profile_flags(ctx, extra_profiles), *args]
     emit(_shown(ctx, full))
     watch = _watch_for(ctx, args, rendered)
-    if guestcompose.wanted():
+
+    def cleaned(line: str) -> None:  # the box's compose files and containers
+        if emit is _err:  # your terminal: the box's ✓ isn't foldyard's own to paint
+            guestcompose.show(line)
+        else:
+            emit(guestcompose.printable(line))
+
+    if guestcompose.wanted():  # the guest's lines cleaned, foldyard's own (no route) as they are
         if watch is None:
-            return guestcompose.stream_to(ctx, full, emit)
+            return guestcompose.stream_to(ctx, full, emit, timeout=timeout, relayed=cleaned)
         return _watching(
-            watch, emit, lambda spawned: guestcompose.stream_to(ctx, full, emit, spawned)
+            watch,
+            emit,
+            lambda spawned: guestcompose.stream_to(
+                ctx, full, emit, spawned, timeout=timeout, relayed=cleaned
+            ),
         )
+    cmd = _in_the_box(ctx, full)
     if watch is None:
-        return devmode.run_stream([*ctx.compose, *full], emit, env=ctx.env, cwd=str(ctx.main))
+        return devmode.run_stream(
+            cmd, cleaned, timeout=timeout, env=ctx.env, cwd=str(ctx.main), on_own=emit
+        )
     return _watching(
         watch,
         emit,
         lambda spawned: devmode.run_stream(
-            [*ctx.compose, *full], emit, env=ctx.env, cwd=str(ctx.main), on_spawn=spawned
+            cmd,
+            cleaned,
+            timeout=timeout,
+            env=ctx.env,
+            cwd=str(ctx.main),
+            on_spawn=spawned,
+            on_own=emit,
         ),
     )
 
@@ -2350,7 +2510,9 @@ def stack_declared(verb: str, box_verb: str | None) -> int | None:
             "drive one ([project].compose is unset in foldyard.toml)."
         )
         if box_verb:
-            print(f"  The dev box: {box_verb}")
+            # box.main refuses it in a box
+            where = " (on your computer)" if box_verb == "fy box down" and config.in_box() else ""
+            print(f"  The dev box: {box_verb}{where}")
         print("  To bring a stack in: fy docs quickstart (step 3) · fy docs configuration")
         return 0
     return 1 if _missing_declared_compose() else None
@@ -2426,14 +2588,18 @@ def ps() -> int:
     return _compose(resolve(), ["ps"])
 
 
-def logs(svc: list[str]) -> int:
+def logs(svc: list[str], *, timestamps: bool = True) -> int:
+    """``fy logs``. ``timestamps``: compose's own (``--timestamps``), each shown in your time in
+    front of its service: the 50-line tails of several services arrive interleaved however their
+    clients read them, and the stamp is what orders them."""
     if (rc := stack_declared("logs", None)) is not None:
         return rc
     if not engine_reachable("follow"):
         return 0
     # `--tail`, not `-n`: podman-compose reads `-n` as its value-less --names, which made the 50 a
     # service name.
-    return _compose(resolve(), ["logs", "-f", "--tail", "50", *svc])
+    stamped = ["--timestamps"] if timestamps else []
+    return _compose(resolve(), ["logs", "-f", "--tail", "50", *stamped, *svc], stamps=timestamps)
 
 
 def shell() -> int:
@@ -2519,7 +2685,9 @@ def remove_devbox_volumes(project: str | None = None) -> int:
     vols = [v for v in vols if v.startswith(prefix)]
     if vols:
         _err(f"+ {eng} volume rm " + " ".join(vols))
-        if subprocess.run([eng, "volume", "rm", *vols], env=ctx.env).returncode != 0:
+        from . import guestcompose
+
+        if guestcompose.stream_here([eng, "volume", "rm", *vols], ctx.env) != 0:
             return 0
     return len(vols)
 
@@ -2775,12 +2943,15 @@ def _project_reclaim(ctx: Context) -> None:
         print(f"  (dev box {name} not running — skipping its reclaim script {script})")
         return
     print(f"▶ running the project's reclaim script in {name} ({script})…")
-    # Login shell so PATH (pnpm/uv) matches an attached `fy box shell`.
-    proc = subprocess.run(
+    from . import guestcompose
+
+    # Login shell so PATH (pnpm/uv) matches an attached `fy box shell`. Relayed: the script is a
+    # repo file the box can write.
+    rc = guestcompose.stream_here(
         [eng, "exec", "-w", checkout, name, "bash", "-lc", shlex.join(_reclaim_argv(script))],
-        env=ctx.env,
+        ctx.env,
     )
-    _reclaim_failed(script, proc.returncode)
+    _reclaim_failed(script, rc)
 
 
 def reclaim_now() -> int:
@@ -2823,7 +2994,9 @@ def nuke() -> int:
         ).stdout.split()
         if vols:
             _err(f"+ {eng} volume rm " + " ".join(vols))
-            subprocess.run([eng, "volume", "rm", *vols], env=ctx.env)
+            from . import guestcompose
+
+            guestcompose.stream_here([eng, "volume", "rm", *vols], ctx.env)
         _remove_external_network(ctx)
         print(f"✓ worktree {ctx.worktree} nuked (shared pnpm/playwright caches kept)")
         return rc

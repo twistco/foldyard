@@ -27,32 +27,27 @@ import shutil
 import stat
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
-from . import boxmounts, config, machine, selfspawn, stack, worktree_registry
+from . import (
+    boxmounts,
+    config,
+    guestcompose,
+    machine,
+    selfspawn,
+    stack,
+    worktree_published,
+    worktree_registry,
+)
+from .term import printable
+
+# The personal, gitignored overlay every checkout reads over foldyard.toml.
+LOCAL_TOML = "foldyard.local.toml"
 
 
 def _err(*a: object) -> None:
     print(*a, file=sys.stderr, flush=True)
-
-
-def _host_only(verb: str, quick: str = "") -> int | None:
-    """Worktree add/remove are host-only: what they make and unmake is your computer's — the
-    worktree registry, the adopted config, a box and a stack of its own — and a box can't make its
-    own box. (A box sees the worktrees root at the same path your computer does; the old reason
-    here, a box-local root, no longer holds.) For ``add``, ``quick`` names the plain worktree a box
-    CAN make itself, inside the checkout (docs/git.md, "Quick worktrees in a box"). None when OK
-    to proceed."""
-    if config.in_box():
-        _err(f"✗ run on your computer — `fy worktree {verb}` sets up the worktree's own box, stack")
-        _err("  and config there, which a box can't do for itself.")
-        if quick:
-            path = shlex.quote(f".claude/worktrees/{quick}")
-            _err("  For a small change that needs none of that, a plain worktree inside the")
-            _err(f"  checkout works from here:  git worktree add --no-track -b <branch> {path}")
-            _err("  (`fy docs git`, under quick worktrees in a box, says what it lacks).")
-        return 1
-    return None
 
 
 # ── foldyard's own git on your computer runs none of the repo's code ──────────────────
@@ -100,6 +95,15 @@ class LazyFetchError(HookScanError):
     """A partial clone, on a git that can't be told not to fetch its missing objects."""
 
 
+class GitTimeout(HookScanError):
+    """Git didn't answer within the caller's timeout while the config was read to be checked: a
+    busy machine, or a file the config includes that never finishes reading (a FIFO)."""
+
+    def __init__(self, seconds: float) -> None:
+        super().__init__(f"git didn't answer within {seconds:g}s")
+        self.seconds = seconds
+
+
 @functools.cache
 def _git_can_refuse_lazy_fetch() -> bool:
     """Whether this git honours ``GIT_NO_LAZY_FETCH`` — it came with ``git --no-lazy-fetch``
@@ -138,15 +142,16 @@ def _lazy_fetch_error(fetchy: set[str]) -> LazyFetchError:
     )
 
 
-def _check_fetch(repo: Path) -> None:
+def _check_fetch(repo: Path, timeout: float | None = None) -> None:
     """Raise unless git can run in ``repo`` here without risking a fetch: on a git older than
     2.44 (no ``GIT_NO_LAZY_FETCH``, so a remote helper no transport policy names stays reachable),
     a repo whose config — every file and include git could read, whatever the include's condition
     (:func:`_scan_config`) — names a promisor remote raises :class:`LazyFetchError`, and one that
-    can't be checked :class:`HookScanError`. Free on a newer git."""
+    can't be checked :class:`HookScanError` — as is one git can't read within ``timeout`` seconds
+    (each ``git config`` it runs). Free on a newer git."""
     if _git_can_refuse_lazy_fetch():
         return
-    _, fetchy = _scan_config(repo)
+    _, fetchy = _scan_config(repo, timeout)
     if fetchy:
         raise _lazy_fetch_error(fetchy)
 
@@ -158,9 +163,9 @@ def _no_fetch_env(base: dict[str, str] | None = None) -> dict[str, str]:
 def _git_read(repo: Path, *args: str, **kw) -> subprocess.CompletedProcess:
     """``git -C repo args…`` for a READ here (a ref, an object, config): no fetch
     (:data:`_NO_FETCH_CONFIG`). A repo this git can't keep from fetching (:func:`_check_fetch`)
-    runs nothing: a failed run (1), the reason said."""
+    runs nothing: a failed run (1), the reason said. A ``timeout`` bounds that check too."""
     try:
-        _check_fetch(repo)
+        _check_fetch(repo, kw.get("timeout"))
     except HookScanError as e:
         _refuse_unscanned(e)
         return subprocess.CompletedProcess(args, 1, "", "")
@@ -173,10 +178,16 @@ _MAX_INCLUDE_DEPTH = 10  # git's own: deeper than this, git itself refuses the c
 _REPO_SCOPES = ("local", "worktree")  # the config files in the repo's .git, which the box writes
 
 
-def _git_config_lines(*args: str) -> list[str]:
+def _git_config_lines(*args: str, timeout: float | None = None) -> list[str]:
     """``git config -z <args…> --list``'s NUL-separated fields. Plain ``git config`` runs nothing
-    from the config it reads. Raises :class:`HookScanError` when git can't read it."""
-    got = subprocess.run(["git", *args, "-z", "--list"], capture_output=True, text=True)
+    from the config it reads — but it blocks on a FIFO it includes, like any git. Raises
+    :class:`HookScanError` when git can't read it, or not within ``timeout`` seconds."""
+    try:
+        got = subprocess.run(
+            ["git", *args, "-z", "--list"], capture_output=True, text=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired as e:
+        raise GitTimeout(timeout or 0) from e
     if got.returncode != 0:
         raise HookScanError(got.stderr.strip() or f"`git {' '.join(args)} --list` failed")
     return got.stdout.split("\0")
@@ -210,6 +221,7 @@ def _scan_file(
     seen: set[str],
     depth: int = 0,
     fetchy: set[str] | None = None,
+    timeout: float | None = None,
 ) -> None:
     """``path``'s hooks into ``hooks`` (and its fetch-enabling keys into ``fetchy``,
     :func:`_note_fetchy`), then every file it includes, WHATEVER the include's
@@ -227,7 +239,7 @@ def _scan_file(
             raise HookScanError(f"the repo's git config includes {path}, which can't be read")
         return
     seen.add(real)
-    for entry in _git_config_lines("config", "-f", str(path), "--no-includes"):
+    for entry in _git_config_lines("config", "-f", str(path), "--no-includes", timeout=timeout):
         key, _, value = entry.partition("\n")
         _add_hook(hooks, key, value)
         if fetchy is not None:
@@ -240,32 +252,38 @@ def _scan_file(
                 if repo_scope:
                     raise HookScanError(f"the repo's git config includes {value!r}, from {path}")
                 continue
-            _scan_file(target, repo_scope, hooks, seen, depth + 1, fetchy)
+            _scan_file(target, repo_scope, hooks, seen, depth + 1, fetchy, timeout)
 
 
-def _config_hooks(repo: Path) -> dict[str, set[str]]:
+def _config_hooks(repo: Path, timeout: float | None = None) -> dict[str, set[str]]:
     """Every config-defined hook git could run for ``repo`` — in its own git, or in a child git it
     starts in another context (``git worktree add``'s, in the new worktree): name → the events
     it is set for (:func:`_scan_config`). Raises :class:`HookScanError` rather than miss one.
     Empty on a git without config hooks — and harmless to over-count: disabling a name that never
     runs changes nothing. A repo this git can't keep from fetching raises :class:`LazyFetchError`
     (:func:`_check_fetch`): every git run on this scan is refused."""
-    hooks, fetchy = _scan_config(repo)
+    hooks, fetchy = _scan_config(repo, timeout)
     if fetchy and not _git_can_refuse_lazy_fetch():
         raise _lazy_fetch_error(fetchy)
     return hooks
 
 
-def _scan_config(repo: Path) -> tuple[dict[str, set[str]], set[str]]:
+def _scan_config(repo: Path, timeout: float | None = None) -> tuple[dict[str, set[str]], set[str]]:
     """``(hooks, fetch-enabling keys)`` from each config file git reads for ``repo``
     (``--show-origin``), then every include target in them whatever its condition
     (:func:`_scan_file`). Raises :class:`HookScanError` when one can't be read."""
     try:
         fields = _git_config_lines(
-            "-C", str(repo), "config", "--show-scope", "--show-origin", "--name-only"
+            "-C",
+            str(repo),
+            "config",
+            "--show-scope",
+            "--show-origin",
+            "--name-only",
+            timeout=timeout,
         )
     except HookScanError as e:
-        if "show-scope" not in str(e):
+        if "show-scope" not in str(e) or isinstance(e, GitTimeout):
             raise
         raise HookScanError(
             "this git can't say which config files it reads (`--show-scope`), so they can't be "
@@ -282,11 +300,13 @@ def _scan_config(repo: Path) -> tuple[dict[str, set[str]], set[str]]:
     seen: set[str] = set()
     fetchy: set[str] = set()
     for path, repo_scope in files.items():
-        _scan_file(path, repo_scope, hooks, seen, fetchy=fetchy)
+        _scan_file(path, repo_scope, hooks, seen, fetchy=fetchy, timeout=timeout)
     return hooks, fetchy
 
 
-def _hookless_env(repo: Path, hooks: dict[str, set[str]] | None = None) -> dict[str, str]:
+def _hookless_env(
+    repo: Path, hooks: dict[str, set[str]] | None = None, timeout: float | None = None
+) -> dict[str, str]:
     """The environment for a host git run in ``repo`` with each of its config hooks disabled —
     appended after any GIT_CONFIG_COUNT entries the caller's own environment already carries.
     Children inherit it, so a hook only a child would see is off there too — and so is a fetch
@@ -294,7 +314,7 @@ def _hookless_env(repo: Path, hooks: dict[str, set[str]] | None = None) -> dict[
     env = _no_fetch_env()
     count = env.get("GIT_CONFIG_COUNT", "")
     n = int(count) if count.isdigit() else 0
-    for name in sorted(_config_hooks(repo) if hooks is None else hooks):
+    for name in sorted(_config_hooks(repo, timeout) if hooks is None else hooks):
         env[f"GIT_CONFIG_KEY_{n}"] = f"hook.{name}.enabled"
         env[f"GIT_CONFIG_VALUE_{n}"] = "false"
         n += 1
@@ -303,24 +323,50 @@ def _hookless_env(repo: Path, hooks: dict[str, set[str]] | None = None) -> dict[
 
 
 def _host_git(
-    repo: Path, *args: str, env: dict[str, str] | None = None, **kw
+    repo: Path,
+    *args: str,
+    env: dict[str, str] | None = None,
+    timeout: float | None = None,
+    **kw,
 ) -> subprocess.CompletedProcess:
     """``git -C repo args…`` with none of the repo's hooks or fsmonitor run, and no fetch (see
     above). For every host-side git here that can reach one: a checkout, a ref update, an index
     refresh. ``env`` defaults to :func:`_hookless_env`; a caller passing its own builds it from
     that (the no-fetch variables are set on it whatever it holds). When the repo's config can't be
-    checked for hooks, git doesn't run: a failed run (1), the reason said."""
+    checked for hooks, git doesn't run: a failed run (1), the reason said. So too when git (or
+    that check) doesn't answer within ``timeout`` seconds: git waits for good on a FIFO the box
+    put in ``.git``."""
     if env is None:
         try:
-            env = _hookless_env(repo)
+            env = _hookless_env(repo, timeout=timeout)
         except HookScanError as e:
             _refuse_unscanned(e)
             return subprocess.CompletedProcess(args, 1, "", "")
     cmd = ["git", *_NO_REPO_CODE, "-C", str(repo), *args]
-    return subprocess.run(cmd, env=_no_fetch_env(env), **kw)
+    try:
+        return subprocess.run(cmd, env=_no_fetch_env(env), timeout=timeout, **kw)
+    except subprocess.TimeoutExpired:
+        _err(
+            f"✗ git didn't answer within {timeout:g}s, so `git {shlex.join(args[:2])}` was stopped."
+        )
+        _err(
+            "  If it never answers, a file under .git/worktrees/, or one .git/config includes, may"
+        )
+        _err("  not be a regular file.")
+        return subprocess.CompletedProcess(args, 1, "", "")
+
+
+# `git worktree add/remove/prune` read main's `.git/worktrees` records, which the box can make a
+# FIFO. Generous — `remove` deletes the whole checkout — since it only has to end a wait for good.
+_WORKTREE_GIT_TIMEOUT = 600
 
 
 def _refuse_unscanned(e: HookScanError) -> None:
+    if isinstance(e, GitTimeout):  # nothing wrong with the config, necessarily: said as it is
+        _err(f"✗ {e} reading this repo's config, which foldyard checks before running git on")
+        _err("  your computer, so none ran. If it never answers, a file .git/config includes may")
+        _err("  not be a regular file.")
+        return
     _err(f"✗ not running git on your computer: {e}.")
     if isinstance(e, LazyFetchError):
         _err(
@@ -368,7 +414,9 @@ def _git_worktree_add(main: Path, argv: list[str]) -> int:
         _refuse_unscanned(e)
         return 1
     skipped = _hooks_skipped(main, ("post-checkout", "reference-transaction"), hooks)
-    rc = _host_git(main, *argv, env=_hookless_env(main, hooks)).returncode
+    rc = _host_git(
+        main, *argv, env=_hookless_env(main, hooks), timeout=_WORKTREE_GIT_TIMEOUT
+    ).returncode
     if rc == 0 and skipped:
         print(
             f"  skipped the repo's git hooks ({', '.join(skipped)}): they live in the .git every "
@@ -450,7 +498,8 @@ def _checkout_in_yard(
         cmd = _checkout_cmd(engine, image, main, wt_dir, oid)
         print(f"▶ checking the worktree out in the VM ({image}, commit {oid[:12]})…")
         print("  $ " + shlex.join(cmd))
-        rc = subprocess.run(cmd, env=env).returncode
+        # Relayed: the container runs the filter drivers the box-writable .git names.
+        rc = guestcompose.stream_here(cmd, env)
     if rc == 0 and _index_on_host(wt_dir):
         _say_lfs(main, oid)
         return 0
@@ -560,7 +609,9 @@ def _admin_dir(wt_dir: Path) -> Path | None:
         text = os.read(fd, 4096).decode(errors="replace")
     finally:
         os.close(fd)
-    return wt_dir / Path(text.removeprefix("gitdir:").strip())  # `/` keeps an absolute one as is
+    # `/` keeps an absolute one as is. A relative one (`worktree.useRelativePaths`) is from the
+    # checkout's REAL dir, as git takes it: under a symlinked worktrees root, `..` is the target's.
+    return Path(os.path.realpath(wt_dir)) / Path(text.removeprefix("gitdir:").strip())
 
 
 def _index_on_host(wt_dir: Path) -> bool:
@@ -574,7 +625,12 @@ def _undo_add(main: Path, wt_dir: Path, branch: str, made_at: str) -> None:
     """Drop the worktree the metadata step made — ``--force``, which skips the dirty check (a
     ``git status``, which would hash files) — and the branch it made, while that is still where it
     was made (``made_at``). Says what it couldn't."""
-    if _host_git(main, "worktree", "remove", "--force", str(wt_dir)).returncode != 0:
+    if (
+        _host_git(
+            main, "worktree", "remove", "--force", str(wt_dir), timeout=_WORKTREE_GIT_TIMEOUT
+        ).returncode
+        != 0
+    ):
         _err("  ✗ couldn't remove the half-made worktree:")
         _err(f"    git -C {main} worktree remove --force {wt_dir}")
     if not made_at:
@@ -613,20 +669,45 @@ def _registered_worktree(main: Path, wt_dir: Path) -> bool:
     return any(f"\nworktree {p}\n" in listing for p in {str(wt_dir), str(wt_dir.resolve())})
 
 
-def _worktree_listing(main: Path) -> str | None:
+# `git worktree list` reads main's config and each `.git/worktrees/<id>` record, all of which a box
+# can write — and git blocks for good on a FIFO it finds there. So a listing is bounded: one that
+# runs out is one git couldn't give.
+_LISTING_TIMEOUT = 10
+
+
+def _worktree_listing(main: Path, timeout: float | None = None) -> str | None:
     """``git worktree list --porcelain`` for ``main``, a newline in front, None when git can't
-    say. Git writes each path verbatim (only ``-z``, git 2.36+, delimits them), so a path is
-    matched in this text as ``\nworktree <path>…`` rather than split into lines, which would cut
-    a path holding a newline. The paths come from the shared ``.git``, which a box writes: data to
-    compare and show, never to act on."""
-    out = subprocess.run(
-        ["git", "-C", str(main), "worktree", "list", "--porcelain"], capture_output=True
-    )
+    say — within ``timeout`` seconds (:data:`_LISTING_TIMEOUT` by default). Git writes each path
+    verbatim (only ``-z``, git 2.36+, delimits them), so a path is matched in this text as
+    ``\nworktree <path>…`` rather than split into lines, which would cut a path holding a newline.
+    The paths come from the shared ``.git``, which a box writes: data to compare and show, never
+    to act on."""
+    try:
+        out = _list_worktrees(main, timeout)
+    except subprocess.TimeoutExpired:
+        return None
     return None if out.returncode != 0 else "\n" + os.fsdecode(out.stdout)
 
 
+def _list_worktrees(main: Path, timeout: float | None = None) -> subprocess.CompletedProcess:
+    """The ``git worktree list --porcelain`` behind :func:`_worktree_listing`, raising
+    ``TimeoutExpired`` for a caller that must tell running out from git saying no."""
+    return subprocess.run(
+        ["git", "-C", str(main), "worktree", "list", "--porcelain"],
+        capture_output=True,
+        timeout=_LISTING_TIMEOUT if timeout is None else timeout,
+    )
+
+
+def _listing_once(main: Path, timeout: float | None = None) -> Callable[[], str | None]:
+    """:func:`_worktree_listing`, asked of git the first time it's called and kept: one listing
+    for a pass over the worktrees, not one per worktree — nor one wait per worktree when git
+    can't give it."""
+    return functools.cache(lambda: _worktree_listing(main, timeout))
+
+
 def _nested_worktrees(main: Path, wt_dir: Path) -> list[str] | None:
-    """The worktrees git records INSIDE ``wt_dir`` — an agent's quick worktree under
+    """The worktrees git records INSIDE ``wt_dir`` — one an agent's own worktree tool made under
     ``.claude/worktrees/``, say (docs/git.md) — or None when git can't list them. Deleting
     ``wt_dir`` deletes them, uncommitted work and all: ``git worktree remove`` takes a worktree
     nested in an ignored dir even without ``--force``, and the yard's check reads only ``wt_dir``'s
@@ -670,6 +751,38 @@ def _refuse_nested(name: str, nested: list[str] | None, *, late: bool = False) -
 def _shown_path(path: str) -> str:
     """A path from the shared ``.git``, safe to print: quoted, control characters escaped."""
     return shlex.quote(path) if path.isprintable() else ascii(path)
+
+
+def _branch_holder(listing: str, branch: str) -> str | None:
+    """The worktree ``listing`` (:func:`_worktree_listing`) names with ``branch`` checked out."""
+    for entry in listing.split("\n\n"):
+        lines = entry.strip("\n").split("\n")
+        if lines[0].startswith("worktree ") and f"branch refs/heads/{branch}" in lines[1:]:
+            return lines[0].removeprefix("worktree ")
+    return None
+
+
+def _refuse_branch_outside_fy(main: Path, branch: str) -> bool:
+    """Refuse (True), saying what to do, a new worktree on ``branch`` when a worktree made outside
+    fy (plain ``git worktree add``, outside the worktrees root) has it checked out: git would
+    refuse it too, but only fy can say that worktree isn't one it manages or takes in. Main's, a
+    registered one, or one in the worktrees root (which ``fy worktree add <its name>`` registers)
+    is left to git's own refusal, and so is everything when git can't list them."""
+    if (listing := _worktree_listing(main)) is None:
+        return False
+    if (held := _branch_holder(listing, branch)) is None:
+        return False
+    # By what each directory is, not its spelling (a case-insensitive disk).
+    here, root = config._stat_ident(held), config._stat_ident(config.worktrees_root(main))
+    if here == config._stat_ident(main) or config._stat_ident(Path(held).parent) == root:
+        return False
+    if here in {config._stat_ident(p) for p in worktree_registry.checkouts(main).values()}:
+        return False
+    _err(f"✗ branch '{printable(branch)}' is checked out in a worktree made outside fy (plain")
+    _err(f"  `git worktree add`): {_shown_path(held)}. fy doesn't manage that worktree, and won't")
+    _err("  take it in. Pick another branch, or commit its work there, remove it with")
+    _err(f"  `git worktree remove {_shown_path(held)}`, and run this again.")
+    return True
 
 
 # ── `remove` reads the worktree in the yard ───────────────────────────────────────────────────
@@ -775,7 +888,10 @@ def _uncommitted_in_yard(
     shown = [*cmd[:script], "<foldyard's check>", *cmd[script + 1 :]]
     print(f"▶ checking '{name}' for uncommitted work in the VM ({image})…")
     print("  $ " + shlex.join(shown))
-    got = subprocess.run(cmd, env=env, stdout=subprocess.PIPE)
+    got = subprocess.run(cmd, env=env, capture_output=True)
+    # What git said there (over the box-writable worktree, its filters and config): shown inert.
+    for line in (got.stderr or b"").decode(errors="replace").splitlines():
+        guestcompose.show(line)
     verdict = _verdict(got.stdout or b"", save=save) if got.returncode == 0 else None
     if verdict is not None:
         return verdict
@@ -897,7 +1013,9 @@ def _remove_checkout(
         if ref:
             _say_parked(name, ref)
     print(f"▶ git worktree remove --force {wt_dir}…")
-    rc = _host_git(main, "worktree", "remove", "--force", str(wt_dir), env=quiet).returncode
+    rc = _host_git(
+        main, "worktree", "remove", "--force", str(wt_dir), env=quiet, timeout=_WORKTREE_GIT_TIMEOUT
+    ).returncode
     if rc != 0:
         _err("✗ git worktree remove failed (above).")
     return rc, ref
@@ -907,13 +1025,124 @@ def _git_has_ref(repo: Path, ref: str) -> bool:
     return _git_read(repo, "show-ref", "--verify", "--quiet", ref).returncode == 0
 
 
-def _branch_of(path: Path) -> str:
-    out = subprocess.run(
-        ["git", "-C", str(path), "rev-parse", "--abbrev-ref", "HEAD"],
-        capture_output=True,
-        text=True,
-    )
+def _branch_of(path: Path, timeout: float | None = None) -> str:
+    """``path``'s branch, asked of git there — ``""`` when git can't say within ``timeout``
+    seconds. Main's on your computer, through :func:`_git_read`: its ``.git`` is the shared one,
+    which git reads for every command here. Any checkout's in a box, plainly: the box's git and
+    ``.git`` are its own. Never a linked worktree's on your computer: :func:`_branch_read`'s."""
+    args = ("rev-parse", "--abbrev-ref", "HEAD")
+    try:
+        if config.in_box():
+            out = subprocess.run(
+                ["git", "-C", str(path), *args], capture_output=True, text=True, timeout=timeout
+            )
+        else:
+            out = _git_read(path, *args, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return ""
     return out.stdout.strip() if out.returncode == 0 else ""
+
+
+def _own_admin_dir(main: Path, wt_dir: Path) -> Path | None:
+    """``wt_dir``'s admin dir (:func:`_admin_dir`), only where that is one directory directly under
+    ``main``'s ``.git/worktrees`` (its ``.git`` file is box-written), and named from there: the
+    path returned is ``main/.git/worktrees/<name>`` whatever the file said. A relative ``gitdir``
+    (``worktree.useRelativePaths``, git 2.48+) is resolved from the checkout's real dir first."""
+    if (admin := _admin_dir(wt_dir)) is None:
+        return None
+    admin = Path(os.path.normpath(admin))
+    home = main / ".git" / "worktrees"
+    if os.path.realpath(admin.parent) != os.path.realpath(home) or admin.name in ("", ".", ".."):
+        return None
+    return home / admin.name
+
+
+# A reftable repo (git 2.45+) keeps each worktree's HEAD in its ref store, and writes this
+# placeholder into the admin dir's HEAD file for older gits to trip on.
+_REFTABLE_HEAD = "refs/heads/.invalid"
+
+
+def _branch_read(main: Path, wt_dir: Path, listing: Callable[[], str | None] | None = None) -> str:
+    """``wt_dir``'s branch as ``git rev-parse --abbrev-ref HEAD`` would say it (``HEAD`` when
+    detached, ``""`` when it can't tell), READ from its HEAD in ``main``'s ``.git/worktrees``
+    rather than asked of git there. For every linked checkout on your computer, registered or not:
+    its ``.git`` file is the box's to write, and can name a git dir — and with it a config — the
+    box built, so nothing runs in it (:func:`devmode.workspaces`). The admin dir and its HEAD are
+    opened without following a link or blocking. A reftable repo's placeholder is answered from
+    ``main``'s own ``git worktree list`` (:func:`_listed_branch`) — ``listing``, when a caller
+    reading several shares one (:func:`_listing_once`). Only a name git would take as a branch is
+    returned: it is printed, and pasted into commands."""
+    if (admin := _own_admin_dir(main, wt_dir)) is None:
+        return ""
+    head = _read_head(admin)
+    if head == f"ref: {_REFTABLE_HEAD}":
+        listed = (listing or _listing_once(main))()
+        if (branch := _listed_branch(listed, wt_dir)) == "HEAD":  # listed detached: no branch name
+            return branch
+    elif head.startswith("ref: refs/heads/"):
+        branch = head.removeprefix("ref: refs/heads/")
+    else:
+        return "HEAD" if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head) else ""
+    return branch if len(branch) <= _BRANCH_MAX and _branch_name_ok(branch) else ""
+
+
+_BRANCH_MAX = 255  # a ref is a file name on most filesystems: no branch is longer
+
+
+def _read_head(admin: Path) -> str:
+    """The HEAD file in ``admin``, stripped; ``""`` when it is no regular file there."""
+    try:
+        dir_fd = os.open(admin, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return ""
+    try:
+        fd = os.open("HEAD", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except OSError:
+        return ""
+    finally:
+        os.close(dir_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ""
+        return os.read(fd, 4096).decode(errors="replace").strip()
+    finally:
+        os.close(fd)
+
+
+def _listed_branch(listing: str | None, wt_dir: Path) -> str:
+    """The branch main's ``git worktree list`` (``listing``, :func:`_worktree_listing`: git runs in
+    main, never in the checkout) names for ``wt_dir`` — ``HEAD`` when it lists it detached, as
+    ``rev-parse`` says it — ``""`` when it names none, or git couldn't list them."""
+    if listing is None:
+        return ""
+    for path in dict.fromkeys((str(wt_dir), os.path.realpath(wt_dir))):
+        at = listing.find(f"\nworktree {path}\n")
+        if at == -1:
+            continue
+        entry = listing[at + 1 :].split("\n\n", 1)[0]
+        for line in entry.split("\n")[1:]:
+            if line.startswith("branch refs/heads/"):
+                return line.removeprefix("branch refs/heads/")
+            if line == "detached":
+                return "HEAD"
+        return ""
+    return ""
+
+
+def _branch_shown(
+    main: Path,
+    wt_dir: Path,
+    *,
+    listing: Callable[[], str | None] | None = None,
+    timeout: float | None = None,
+) -> str:
+    """``wt_dir``'s branch, for display: git's answer in a box, :func:`_branch_read` on your
+    computer — even for a checkout it registered, whose ``.git`` file the box can rewrite. Within
+    ``timeout`` seconds wherever git is asked (``fy tui`` asks on its event loop); ``listing``
+    shares main's worktree listing across a pass (:func:`_listing_once`)."""
+    if config.in_box():
+        return _branch_of(wt_dir, timeout=timeout)
+    return _branch_read(main, wt_dir, listing or _listing_once(main, timeout))
 
 
 def _local_state_roots() -> tuple[Path, ...]:
@@ -960,6 +1189,7 @@ def _remove_local_state(name: str) -> bool:
 
     main = stack.main_repo()
     worktree_registry.unregister(main, name)
+    worktree_published.publish(main)
     roots = _local_state_roots()
     ok = True
     try:
@@ -1100,7 +1330,7 @@ def _adopt_config(name: str) -> bool:
             if base is not None and base.identical:
                 try:
                     configpin.adopt(cfg, reviewed=drift.tree_digest(), baseline=base.digest)
-                except (configpin.ReviewStale, configpin.NeedsNewerFoldyard):
+                except (configpin.ReviewStale, configpin.NeedsNewerFoldyard, configpin.Unparseable):
                     pass  # changed since it was compared, or too new: the review below says which
                 else:
                     print(f"✓ config adopted — identical to main's ({base.digest}).", flush=True)
@@ -1129,36 +1359,21 @@ def _box_up(name: str) -> int:
     return subprocess.run(selfspawn.python_m("foldyard", "box", "up"), env=env).returncode
 
 
-def add(
-    name: str, branch: str = "", base: str = "", assume_yes: bool = False, box_up: bool = False
-) -> int:
-    """Create a host-sibling worktree under the worktrees root, record it in the host's
-    worktree registry, init its config, and offer that config for adoption (:func:`_adopt_config`)
-    — a first adoption, wherever it happens, mirrors main's keyless posture into the worktree
-    (:func:`foldyard.keyless.seed_posture`). ``box_up`` then starts its box (:func:`_box_up`) —
-    only once its config is adopted, since the host would run nothing for it otherwise.
-
-    A brand-new branch forks off ``base`` (an explicit ``--from``), else the project's default
-    branch (:func:`_default_base_ref`) — NOT the primary checkout's current HEAD.
-
-    On a worktree that ALREADY exists (one from before the registry, or made with plain ``git
-    worktree add``) it registers instead, once the operator has confirmed its real path — the one
-    way a worktree comes (back) under host management. See :mod:`foldyard.worktree_registry`.
-    ``box_up`` starts it there too; that box's own launch gate asks for any adoption still owed."""
-    if (rc := _host_only("add", quick=name)) is not None:
-        return rc
+def refuse_name(name: str, branch: str = "") -> bool:
+    """Refuse (True), saying why, a worktree ``name`` foldyard can't use: the same rules on
+    your computer and in a box."""
     if name == "main":
         # "main" is the positional label for the PRIMARY checkout (the repo root) in the workspaces
         # view + its posture dir; a worktree named "main" would show as a second "main" card (and
         # used to collide in posture state). Reserve it so the two are always distinct.
         _err("✗ 'main' is reserved for the primary checkout — pick another worktree name")
-        return 1
+        return True
     if name == "worktrees":
         # "worktrees" collides with the legacy VS Code state layout: vscode/<name> for this name
         # IS the legacy root (see _local_state_roots), so removing the worktree's state would
         # delete every worktree's legacy state. Reserve it outright.
         _err("✗ 'worktrees' is reserved (collides with foldyard's state layout) — pick another")
-        return 1
+        return True
     path = Path(name)
     if path.is_absolute() or len(path.parts) != 1 or name in ("..", "."):
         # Must be a single plain relative path component: devmode.worktree_keys() discovers
@@ -1181,15 +1396,47 @@ def add(
             if _branch_name_ok(suggested) and not dashed.startswith("-"):
                 hint = f"fy worktree add {shlex.quote(dashed)} {shlex.quote(suggested)}"
                 _err(f"  the first argument is the worktree's directory — did you mean `{hint}`?")
+        return True
+    return False
+
+
+def add(
+    name: str, branch: str = "", base: str = "", assume_yes: bool = False, box_up: bool = False
+) -> int:
+    """Create a host-sibling worktree under the worktrees root, record it in the host's
+    worktree registry, init its config, and offer that config for adoption (:func:`_adopt_config`)
+    — a first adoption, wherever it happens, mirrors main's keyless posture into the worktree
+    (:func:`foldyard.keyless.seed_posture`). ``box_up`` then starts its box (:func:`_box_up`) —
+    only once its config is adopted, since the host would run nothing for it otherwise.
+
+    A brand-new branch forks off ``base`` (an explicit ``--from``), else the project's default
+    branch (:func:`_default_base_ref`) — NOT the primary checkout's current HEAD.
+
+    On a worktree that ALREADY exists in the worktrees root it registers instead, once the operator
+    has confirmed its real path — the one way a worktree comes (back) under host management: one a
+    box made, one from before the registry, or one made with plain ``git worktree add`` there. See
+    :mod:`foldyard.worktree_registry`. A plain one elsewhere isn't an fy worktree: a new worktree
+    on a branch it has checked out is refused, saying so (:func:`_refuse_branch_outside_fy`).
+    ``box_up`` starts it there too; that box's own launch gate asks for any adoption still owed."""
+    if config.in_box():
+        from . import boxworktree
+
+        return boxworktree.add(name, branch, base, box_up=box_up)
+    if refuse_name(name, branch):
         return 1
     main = stack.main_repo()
     wt_root = config.worktrees_root(main)
     again = _add_command(name, branch, base)
     branch = branch or f"wt/{name}"
     wt_dir = wt_root / name
+    # Never at or inside another project's checkout or root (config.NESTED).
+    if why := config.claimed_elsewhere(wt_dir, main):
+        _err(f"✗ {why}")
+        return 1
     if wt_dir.exists() or wt_dir.is_symlink():
-        rc = _register_existing(main, name, wt_dir, assume_yes)
-        return _box_up(name) if box_up and rc == 0 else rc
+        return _register_existing(main, name, wt_dir, assume_yes, box_up)
+    if _refuse_branch_outside_fy(main, branch):
+        return 1
     if _no_pooled_port(name):
         return 1
     wt_root.mkdir(parents=True, exist_ok=True)
@@ -1236,7 +1483,13 @@ def add(
         # Git GUIs implement "push" as push-to-tracking-branch, so a tracked origin/main
         # turns a routine branch push into a direct push TO main (bitten twice).
         argv = ["worktree", "add", "--no-track", "-b", branch, str(wt_dir)] + ([ref] if ref else [])
-        print(f"  new branch off {ref or f'current HEAD ({_branch_of(main)})'}")
+        # Either is read from the shared .git, which the box writes: shown inert.
+        print(f"  new branch off {printable(ref or f'current HEAD ({_branch_of(main)})')}")
+    # Again, as late as can be: the VM and the yard were readied meanwhile, and the root's path
+    # inside main is the box's to swap for a link.
+    if why := config.claimed_elsewhere(wt_dir, main):
+        _err(f"✗ {why}")
+        return 1
     rc = _git_worktree_add(main, argv)
     if rc != 0:
         _err("✗ git worktree add failed")
@@ -1244,9 +1497,14 @@ def add(
     if (rc := _checkout_in_yard(main, wt_dir, branch, yard, again, made="-b" in argv)) != 0:
         return rc
     worktree_registry.register(main, name, wt_dir)
+    worktree_published.publish(main)
     _claim_ports(name)
+    worktree_published.publish(main)  # with the ports it was just given
 
-    _init_in_yard(main, wt_dir)  # first: it copies foldyard.local.toml, which is adopted too
+    # All before the adoption: they bring the config that is adopted.
+    _private_copy(main, wt_dir)  # a private setup's untracked files, from main's adopted copy
+    _local_copy(main, wt_dir)  # main's adopted foldyard.local.toml, before the script copies it
+    _init_in_yard(main, wt_dir)  # the project's own script, for its other gitignored files
 
     # Its first adoption also mirrors main's keyless posture in (configpin.adopt), here or later.
     adopted = _adopt_config(name)
@@ -1343,11 +1601,22 @@ def _claim_ports(name: str, *, moving: bool = False) -> bool:
     return True
 
 
-def _register_existing(main: Path, name: str, wt_dir: Path, assume_yes: bool) -> int:
+def _asked(question: str, default: bool) -> bool:
+    try:
+        answer = input(question).strip().lower()
+    except EOFError:
+        return False
+    return answer in ("y", "yes") or (default and not answer)
+
+
+def _register_existing(
+    main: Path, name: str, wt_dir: Path, assume_yes: bool, box_up: bool = False
+) -> int:
     """``add`` on a checkout that already exists: record it, after the operator has seen what it
-    really is. Only a real directory that git tracks as a worktree of ``main`` qualifies — a dir
-    the box planted has no worktree metadata, and a symlink would register someone else's
-    checkout."""
+    really is and what registering does to the boxes using it. ``box_up`` starts its box; without
+    it the operator is asked, where its dependency dirs are about to go read-only elsewhere. Only a
+    real directory that git tracks as a worktree of ``main`` qualifies — a dir the box planted has
+    no worktree metadata, and a symlink would register someone else's checkout."""
     if wt_dir.is_symlink() or not (wt_dir / ".git").exists():
         _err(f"✗ already exists, and is not a worktree checkout: {wt_dir}")
         return 1
@@ -1358,33 +1627,64 @@ def _register_existing(main: Path, name: str, wt_dir: Path, assume_yes: bool) ->
         print(f"✓ worktree '{name}' is already registered ({wt_dir})")
         if _no_pooled_port(name):
             return 1
-        return 0 if _claim_ports(name, moving=True) else 1
+        if not _claim_ports(name, moving=True):
+            return 1
+        worktree_published.publish(main)
+        return _box_up(name) if box_up else 0
     if _no_pooled_port(name):
         return 1
-    print(f"'{name}' already exists: {os.path.realpath(wt_dir)} (branch {_branch_of(wt_dir)}).")
+    print(
+        f"'{name}' already exists: {printable(os.path.realpath(wt_dir))} "
+        f"(branch {printable(_branch_read(main, wt_dir))})."
+    )
     print("  Registering it lets your computer act on it: run its daemons, heal its git index,")
     print("  and reconcile it once its foldyard.toml is adopted.")
-    if not assume_yes:
-        try:
-            answer = input("Register it? (y/N): ").strip()
-        except EOFError:
-            answer = ""
-        if answer not in ("y", "Y"):
-            print("Not registered.")
-            return 1
+    masked = bool(config.box_shadow_volumes())
+    if masked:
+        print("  Its dependency dirs ([box].shadow_volumes) go read-only in every other box, so a")
+        print(
+            "  session using it there can't install or run its tools any more, only edit: it needs"
+        )
+        print("  a box of its own from then on.")
+    if not assume_yes and not _asked("Register it? (y/N): ", default=False):
+        print("Not registered.")
+        return 1
+    if masked and not box_up and not assume_yes:
+        box_up = _asked("Start its box too? (Y/n): ", default=True)
     try:
         worktree_registry.register(main, name, wt_dir)
     except ValueError as e:
         _err(f"✗ {e}")
         return 1
+    worktree_published.publish(main)
+    from . import boxworktree
+
+    boxworktree.promoted(main, wt_dir)
     _claim_ports(name)
+    worktree_published.publish(main)  # with the ports it was just given
+    if os.path.lexists(wt_dir / "foldyard.toml"):  # never over a config already there
+        from . import privatecfg
+
+        if privatecfg.enabled(main):
+            print(
+                f"  its foldyard.toml was kept: `fy worktree init {name}` replaces it with main's"
+            )
+    else:
+        _private_copy(main, wt_dir)
+    _local_copy(main, wt_dir)  # a box-made worktree never ran the project's init script
     print(f"✓ worktree '{name}' registered.  Bring its stack up:  WORKTREE={name} fy up")
     _say_unmasked(main, name, fresh=False)
+    if box_up:
+        return _box_up(name)
+    if masked:
+        print(f"  Its own box, to install and run things in:  WORKTREE={name} fy box up")
     return 0
 
 
 def init_config(name: str) -> int:
-    """Run the consumer's ``[project].worktree_init`` script for ``name`` — INSIDE THE YARD.
+    """Give worktree ``name`` main's adopted ``foldyard.local.toml`` if it has none
+    (:func:`_local_copy`), then run the consumer's ``[project].worktree_init`` script for it —
+    INSIDE THE YARD.
 
     The script's whole job is copying each project's gitignored local config (env files, editor
     and agent settings) from the source checkout into the new one. Both live in the mount, so it
@@ -1397,12 +1697,65 @@ def init_config(name: str) -> int:
     Returns 0 when it ran (or there's nothing to run). Non-fatal by design: a config-copy hiccup
     must not strand the already-created worktree, and when the engine or box image isn't available
     yet this SKIPS with the command to run later rather than falling back to the host."""
+    plain = Path(name)
+    if plain.is_absolute() or len(plain.parts) != 1 or name == "..":
+        # It is joined to the worktrees root and written to: a path would lead somewhere else.
+        _err(f"✗ '{name}' must be a single relative path component, a worktree's name")
+        return 1
     main = stack.main_repo()
     wt_dir = config.worktrees_root(main) / name
     if not wt_dir.is_dir():
         _err(f"✗ no worktree at {wt_dir} — `fy worktree add {name}` first")
         return 1
+    _private_copy(main, wt_dir)
+    _local_copy(main, wt_dir)
     return _init_in_yard(main, wt_dir)
+
+
+def _local_copy(main: Path, wt_dir: Path) -> None:
+    """Give ``wt_dir`` main's ADOPTED ``foldyard.local.toml`` when it has none of its own.
+
+    The file is personal and gitignored, so git never brings it along, and a project's init
+    script was the only thing that copied it: a worktree a box made, or one registered later,
+    never ran that, and came up without the developer's ``keyless`` (refused, since there's no
+    in-box login). foldyard owns the file, so it copies it, for every project.
+
+    Main's ADOPTED copy, never main's tree (which the box can write): what your computer already
+    runs for main, so the worktree's first adoption takes it without a prompt. Only where the
+    worktree has none (a link counts as one), so an edit made for this worktree stays; a box
+    creating one between the look and the write gets it replaced by main's reviewed bytes.
+    Written from your computer through :mod:`mountwrite`, rooted at the worktrees root, so
+    neither the file nor the worktree's own directory can be a link that sends the write
+    elsewhere — the same path a private setup's copy takes (ADR-0037). Non-fatal, like the init
+    script: a worktree already made must not be stranded by its config copy."""
+    from . import configpin, mountwrite
+
+    selected = configpin.current_dir(config.Config(repo_root=main, worktree="", toml={}))
+    if selected is None:
+        return  # nothing reviewed to copy; main's own adoption comes first
+    data = configpin._read_files(selected).get(LOCAL_TOML)
+    if data is None:
+        return
+    wt_root, rel = wt_dir.parent, Path(wt_dir.name)
+    try:
+        if LOCAL_TOML in mountwrite.listdir(wt_root, rel):
+            return
+        mountwrite.write(wt_root, rel / LOCAL_TOML, data, mode=0o600)
+    except (OSError, ValueError) as e:
+        _err(f"⚠ couldn't copy main's {LOCAL_TOML} into {printable(str(wt_dir))}: {e}")
+        return
+    print(f"▶ copied main's adopted {LOCAL_TOML} (your personal settings) into the worktree")
+
+
+def _private_copy(main: Path, wt_dir: Path) -> None:
+    """In a private setup (``[project] private`` in main's ADOPTED config, ADR-0037), write the
+    files git doesn't bring along into ``wt_dir``: main's adopted config and the foldyard skill,
+    from your computer (:func:`foldyard.privatecfg.sync_worktree`). Non-fatal, like the init
+    script: a worktree already made must not be stranded by its config copy."""
+    from . import privatecfg
+
+    if privatecfg.enabled(main):
+        privatecfg.sync_worktree(main, wt_dir.parent, wt_dir.name)
 
 
 def _init_in_yard(main: Path, wt_dir: Path) -> int:
@@ -1454,7 +1807,8 @@ def _init_in_yard(main: Path, wt_dir: Path) -> int:
         str(main),
     ]
     print("  $ " + " ".join(cmd))
-    if subprocess.run(cmd, env=env).returncode != 0:
+    # Relayed: the script is a repo file the box can write.
+    if guestcompose.stream_here(cmd, env) != 0:
         print("  (worktree init reported problems — continuing)")
     return 0
 
@@ -1477,10 +1831,10 @@ def remove(name: str, force: bool = False, assume_yes: bool = False, discard: bo
     :func:`_registered_worktree`): under ``--force`` the dir is deleted directly +
     ``git worktree prune``, since ``git worktree remove`` can't remove what git no longer
     tracks. Git has nothing there to check or park, so no yard is needed."""
-    from . import box, transcripts
+    from . import box, boxworktree, transcripts
 
-    if (rc := _host_only("remove")) is not None:
-        return rc
+    if config.in_box():
+        return boxworktree.remove(name, force=force, discard=discard)
     main = stack.main_repo()
     wt_root = config.worktrees_root(main)
     wt_dir = wt_root / name
@@ -1522,8 +1876,19 @@ def remove(name: str, force: bool = False, assume_yes: bool = False, discard: bo
         _err(f"✗ no worktree named '{name}' under {wt_root}")
         return 1
 
+    # Git that can't list main's worktrees in time is blocked on main's records (a FIFO the box put
+    # there), and `git worktree remove` would block on the same — after the box and stack were
+    # gone. So that is asked first, and refused, `--discard` or not.
+    try:
+        _list_worktrees(main)
+    except subprocess.TimeoutExpired:
+        _err(f"✗ git didn't answer within {_LISTING_TIMEOUT}s listing {main}'s worktrees, so")
+        _err(f"  '{name}' was NOT removed, and nothing was torn down. On a busy machine, retry; if")
+        _err("  it never answers, a file under .git/worktrees/, or one .git/config includes, may")
+        _err("  not be a regular file.")
+        return 1
     project = f"{config.project_prefix()}-{name}"
-    branch = _branch_of(wt_dir)
+    branch = printable(_branch_shown(main, wt_dir))  # display only: the branch is kept
     orphaned = not _registered_worktree(main, wt_dir)
     if orphaned and not force:
         _err(f"✗ '{name}' is ORPHANED — the checkout exists at {wt_dir} but git no longer")
@@ -1566,7 +1931,10 @@ def remove(name: str, force: bool = False, assume_yes: bool = False, discard: bo
         print("       checkout directory is deleted")
     print("  5. delete its local mode, isolated VS Code state + adopted config")
     if branch:
-        print(f"  The branch '{branch}' is KEPT (delete it later with: git branch -D {branch}).")
+        print(
+            f"  The branch '{branch}' is KEPT "
+            f"(delete it later with: git branch -D {shlex.quote(branch)})."
+        )
     if not (assume_yes or force):
         try:
             answer = input("Proceed? (y/N): ").strip()
@@ -1615,7 +1983,7 @@ def remove(name: str, force: bool = False, assume_yes: bool = False, discard: bo
         except OSError as e:
             _err(f"✗ couldn't delete {wt_dir}: {e}")
             return 1
-        rc = _host_git(main, "worktree", "prune").returncode
+        rc = _host_git(main, "worktree", "prune", timeout=_WORKTREE_GIT_TIMEOUT).returncode
         if rc != 0:
             _err("✗ git worktree prune failed — the checkout dir was deleted, but stale")
             _err(f"  worktree metadata may remain (re-run: git -C {main} worktree prune).")
@@ -1641,19 +2009,47 @@ def remove(name: str, force: bool = False, assume_yes: bool = False, discard: bo
     return 0
 
 
+# In a box: whose each worktree is, so which `fy worktree remove` takes there (all but the first).
+_OWNER_NOTES = {
+    "registered": "  (registered on your computer)",
+    "box": "  (made in a box)",
+    "plain": "  (not registered)",
+}
+
+
 def list_() -> int:
     """List main + each worktree with its branch (lightweight; no engine needed). On your
-    computer, a checkout the host has no record of is marked, with the verb that registers it."""
+    computer, a checkout the host has no record of is marked, with the verb that registers it. In a
+    box, each says whose it is, where the box can tell."""
     main = stack.main_repo()
     wt_root = config.worktrees_root(main)
     known = set() if config.in_box() else set(worktree_registry.checkouts(main))
-    print(f"  {'main':<18} {_branch_of(main):<28} {main}")
+    from . import boxworktree
+
+    made_here = set(boxworktree.names(main)) - known
+    published = worktree_published.read(main) if config.in_box() else None
+    # Names and branches here come from dirs and a .git the box writes: each shown inert.
+    main_branch = _branch_of(main, timeout=_LISTING_TIMEOUT)
+    print(f"  {'main':<18} {printable(main_branch):<28} {main}")
     if wt_root.is_dir():
+        listing = _listing_once(main)
         for d in sorted(wt_root.iterdir()):
             if d.is_dir() and (d / ".git").exists():
-                note = "" if config.in_box() or d.name in known else "  (not registered)"
-                print(f"  {d.name:<18} {_branch_of(d):<28} {d}{note}")
-    if not config.in_box() and (stray := worktree_registry.unregistered(main, wt_root)):
-        print(f"\n  Not registered — your computer runs nothing for: {', '.join(stray)}.")
+                if config.in_box():
+                    note = _OWNER_NOTES.get(boxworktree.owner(main, d.name, published), "")
+                elif d.name in known:
+                    note = ""
+                elif d.name in made_here:
+                    note = "  (made in a box)"
+                else:
+                    note = "  (not registered)"
+                branch = _branch_shown(main, d, listing=listing)
+                print(
+                    f"  {printable(d.name):<18} {printable(branch):<28} {printable(str(d))}{note}"
+                )
+    stray = [] if config.in_box() else worktree_registry.unregistered(main, wt_root)
+    if stray := [n for n in stray if n not in made_here]:
+        shown = ", ".join(printable(n) for n in stray)
+        print(f"\n  Not registered — your computer runs nothing for: {shown}.")
         print("  If one is yours: `fy worktree add <name>` (asks before registering).")
     return 0

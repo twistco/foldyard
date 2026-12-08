@@ -68,10 +68,11 @@ and a bare `git stash pop` takes whatever went on last, which may be theirs. Lab
 ## When the project doesn't use foldyard
 
 Sometimes `foldyard.toml` is the human's private file, not the project's: they contribute to a
-project that doesn't use foldyard and keep their setup untracked. Check before treating it as the
-project's: `git ls-files --error-unmatch foldyard.toml` fails when git doesn't track it. If it
-doesn't, never commit the foldyard files or mention foldyard in tracked files, commits or PR text,
-never delete ignored files (`git clean -x`/`-X`, `git stash --all`), and ask before changing
+project that doesn't use foldyard and keep their setup untracked. `private = true` under `[project]`
+says so, and your system prompt then carries a note about it. Otherwise, check before treating the
+file as the project's: `git ls-files --error-unmatch foldyard.toml` fails when git doesn't track it.
+If it doesn't, never commit the foldyard files or mention foldyard in tracked files, commits or PR
+text, never delete ignored files (`git clean -x`/`-X`, `git stash --all`), and ask before changing
 `foldyard.toml`. `fy docs private-config` has the whole setup.
 
 ## Working in another checkout
@@ -85,18 +86,18 @@ with their own tools. Don't route around it (another install dir, a copy, `chmod
 checkout's own box — the `RUN-IT-IN-ITS-OWN-BOX` file in the read-only dir has the command. If that
 box isn't running, `fy box up` for it runs only on their computer: ask them.
 
-## A quick worktree for a small change
+## A worktree of your own
 
-`fy worktree add` gives a worktree its own box, stack and ports, and only the human can run it. For
-a small change that needs none of that, make a plain git worktree from your box, inside the
-checkout: `git worktree add --no-track -b <branch> .claude/worktrees/<name> [<start>]` (where your
-own worktree tool puts it), and `git worktree remove` it when done. Always pass `--no-track`: from a
-remote start such as `origin/main` the branch would otherwise track it, and a push can land there.
-Inside the checkout its path is the same on their computer as in your box, which git's shared record
-of worktrees needs. Never put one anywhere else (`/tmp`, your home, the worktrees root), and never
-run `git worktree prune`. It has no volumes over its dependency dirs, so keep an install's output in
-the box (`UV_PROJECT_ENVIRONMENT=/tmp/<name>-venv`, say) rather than in the worktree. If the change
-needs a stack, ask for `fy worktree add`. `fy docs git` has the details.
+Run `fy worktree add <name>` in your box for a worktree that needs no stack; it prints what you got.
+Its dependency dirs are volumes, so install in it freely; if they are read-only and empty, the box
+was restarted and hasn't put them back yet: the same command mounts them again (not under gVisor,
+where it says so: install in a box of its own, below). If the change turns out to need a stack,
+ports or a box of its own, ask the human to run `fy worktree add <name> --box` on their computer,
+which registers it in place. With `[box] git_index_split = false` nothing stops a plain
+`git worktree add` or `git worktree prune` here: run neither. When you're done with one, remove it
+with `fy worktree remove <name>`; that takes an old plain `git worktree add` one too, and one that
+is registered on the human's computer is theirs to remove (`fy worktree list` says which is which).
+`fy docs git` has the details.
 
 ## When you need something you don't have
 

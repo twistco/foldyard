@@ -96,6 +96,11 @@ nav:
       - Deep-dives: prior-art/README.md
       - Archive: archive/README.md
   - Contributing:
+      - dev/testing.md
+      - dev/ci.md
+      - dev/gotchas.md
+      - dev/invariants.md
+      - dev/security.md
       - releasing.md
       - linux-support.md
       - isolation-layers.md
@@ -107,3 +112,4 @@ nav:
       - monitor-pipeline.md
       - ebpf-monitoring-spike.md
       - forwarder-spike.md
+      - guest-os.md

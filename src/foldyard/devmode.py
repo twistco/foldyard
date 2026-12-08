@@ -42,6 +42,7 @@ its main():
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import fcntl
 import getpass
@@ -53,7 +54,7 @@ import socket
 import stat
 import subprocess
 import sys
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
@@ -62,6 +63,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from . import config, configpin, mountwrite, worktree_registry
 from .machine_backend import LimaBackend, retired_block
 from .plugins import DoctorContext, registry
+from .term import printable
 
 if TYPE_CHECKING:
     from .box import EnvDrift
@@ -182,12 +184,15 @@ def _load(path: Path) -> dict:
         return {}
 
 
-def read(apply_expiry: bool = True) -> dict:
+def read(apply_expiry: bool = True, settle: bool = True) -> dict:
     """Current posture from the right source for where we run.
 
     Returns {"mode": {axis: value}, "expires": {axis: iso}, "written": iso|None,
     "daemons": {...}|None, "source": str}. With apply_expiry, a lapsed TTL reads as
-    off (the supervisor separately writes that back).
+    off, and a switch that can't work without it as lowered too (:func:`settle_incoherent`):
+    what the supervisor writes back, so nothing reading meanwhile (`fy up` rendering the stack)
+    sees a mode the supervisor won't write. ``settle=False`` leaves that to the caller
+    (:func:`set_mode`, whose own updates may be what a stranded switch needs).
     """
     src = config.mirror_file() if in_box() else config.mode_file()
     raw = _load(src)
@@ -201,17 +206,22 @@ def read(apply_expiry: bool = True) -> dict:
             mode[axis] = defaults[axis]
     expires = {a: t for a, t in (raw.get("expires") or {}).items() if a in rungs}
     if apply_expiry:
+        lapsed = False
         for axis, iso in list(expires.items()):
             exp = _parse(iso)
             if exp is None or exp <= now():
                 mode[axis] = defaults[axis]
                 del expires[axis]
+                lapsed = True
+        if lapsed and settle:
+            mode.update(settle_incoherent(mode))
     return {
         "mode": mode,
         "expires": expires,
         "written": raw.get("written"),
         "daemons": raw.get("daemons"),
         "capabilities": raw.get("capabilities"),  # box mirror only; the host reads the state file
+        "stack_lapse": raw.get("stack_lapse"),  # box mirror only; see stack_lapse()
         "source": str(src),
     }
 
@@ -226,6 +236,10 @@ def write_mirror(
     payload = {**mode, "expires": expires, "written": _iso(now()), "daemons": daemons or {}}
     if capabilities is not None:
         payload["capabilities"] = capabilities
+    # A COPY of the host's record of a lapse the running stack hasn't caught up with, so the box's
+    # `fy doctor` can say it too. The host never reads it back from here (stack_lapse).
+    if lapse := _load(config.stack_lapse_file()):
+        payload["stack_lapse"] = lapse
     # On the mount: never through a symlink the box planted there (mountwrite).
     data = (json.dumps(payload, indent=2) + "\n").encode()
     mountwrite.write_file(config.mirror_file(), data, within=config.repo_root())
@@ -310,14 +324,32 @@ def set_mode(
     validate_updates(updates)
     emergency_rungs = emergency()
 
-    state = read(apply_expiry=True)
+    state = read(apply_expiry=True, settle=False)
     mode, expires = state["mode"], state["expires"]
-    prev_posture = posture_signature(mode)  # before applying the updates
+    written = read(apply_expiry=False)
+    lapsed = written["expires"].keys() - expires.keys()
+    # The "before" is the file AS WRITTEN, a lapsed level included: until something reconciles
+    # it, the running stack still has what that level set up, and the supervisor's expiry writes
+    # the lapse back without reconciling. So a change made after a lapse reconciles the lapsed
+    # switch too, and the expiry itself sees the change it made.
+    prev_posture = posture_signature(written["mode"])
     for axis, value in updates.items():
         mode[axis] = value
         if value in emergency_rungs.get(axis, ()):  # plugin-declared emergency rungs carry a TTL
             expires[axis] = _iso(now() + timedelta(seconds=ttl or DEFAULT_TTL))
         else:
+            expires.pop(axis, None)
+    # A lapse the supervisor hasn't written back yet: lower what it strands, as the expiry would,
+    # but only after this command's updates (renewing the level keeps what needs it), never a
+    # switch it sets, and saying so.
+    if lapsed:
+        for axis, value in settle_incoherent(mode, keep=updates).items():
+            print(
+                f"⚠ {printable(axis)}={printable(str(mode[axis]))} lowered to "
+                f"{printable(value)}: a time limit ran out on what it needs",
+                file=sys.stderr,
+            )
+            mode[axis] = value
             expires.pop(axis, None)
 
     # Coherence gate (plugin mode_issues, on the FULL prospective mode): an "error" combination
@@ -351,7 +383,8 @@ def set_mode(
     # overlay/env-only changes (llm=off→record flips TANGIBLE_LLM_MODE) both count. Best-effort +
     # already-up-only; see stack.reconcile_posture. `reconcile=False` lets the TUI apply the file
     # FIRST (instant button highlight) then run the slow compose reconcile off the UI thread via
-    # `reconcile_stack`.
+    # `reconcile_stack`. The supervisor's expiry passes it too, and never reconciles: compose in
+    # the tick can outlast the heartbeat, so it records the lapse instead (record_stack_lapse).
     if reconcile:
         reconcile_stack(prev_posture, new_posture, sink=reconcile_sink)
     return {
@@ -390,7 +423,7 @@ def reconcile_stack(
     )
 
 
-def settle_incoherent(mode: dict) -> dict[str, str]:
+def settle_incoherent(mode: dict, keep: Collection[str] = ()) -> dict[str, str]:
     """Extra axis→default flips that make ``mode`` coherent — the expiry cascade (proposal E).
 
     TTL expiry is a forced de-escalation that must never be refused, but reverting one axis can
@@ -407,7 +440,9 @@ def settle_incoherent(mode: dict) -> dict[str, str]:
     Two switches whose injection rules overlap are left alone. An expiry only turns switches off,
     so it never creates an overlap, and resolving one it finds would mean picking which credential
     survives by declaration order, the same accident the overlap check exists to remove. The proxy
-    injects neither side meanwhile (``Registry.injecting_rules``) and the operator decides."""
+    injects neither side meanwhile (``Registry.injecting_rules``) and the operator decides.
+
+    ``keep``: switches never lowered (the ones a `fy mode` command sets itself)."""
 
     def _errors(m: dict) -> list[str]:
         return [msg for sev, msg in registry().mode_issues(m, overlaps=False) if sev == "error"]
@@ -417,7 +452,7 @@ def settle_incoherent(mode: dict) -> dict[str, str]:
     defaults = axis_defaults()
     while errors := _errors(current):
         for axis, default in defaults.items():
-            if current.get(axis, default) == default:
+            if axis in keep or current.get(axis, default) == default:
                 continue
             trial = {**current, axis: default}
             if len(_errors(trial)) < len(errors):
@@ -430,10 +465,10 @@ def settle_incoherent(mode: dict) -> dict[str, str]:
             # everything-at-rest; if THAT is coherent, settle every non-default axis down.
             # Still downgrade-only; if even all-defaults errors (a plugin's unconditional
             # error), leave the posture visible rather than thrash.
-            all_default = dict(defaults)
+            all_default = {**defaults, **{a: current[a] for a in keep if a in current}}
             if not _errors(all_default):
                 flips.update(
-                    {a: d for a, d in defaults.items() if current.get(a, d) != d},
+                    {a: d for a, d in all_default.items() if current.get(a, d) != d},
                 )
             break
     return flips
@@ -706,10 +741,13 @@ def workspaces() -> list[dict]:
         )
     items[1:] = sorted(items[1:], key=lambda i: i["name"])
     rows = ps_labels(timeout=5)
+    from . import worktree  # lazy: devmode is on the hot path
+
+    listing = worktree._listing_once(repo, _CARD_GIT_TIMEOUT)  # one per refresh, not per card
     for item in items:
         wt = "" if item["name"] == "main" else item["name"]
         if item["registered"]:
-            _describe_checkout(item, wt)
+            _describe_checkout(item, wt, listing)
         if rows is None:
             item["containers"] = None
             item["devbox"] = False
@@ -721,8 +759,16 @@ def workspaces() -> list[dict]:
     return items
 
 
-def _describe_checkout(item: dict[str, Any], wt: str) -> None:
-    """A registered card's app port (from its adopted config) and branch (``git rev-parse``)."""
+# `fy tui` refreshes the cards on its event loop: no git asked for one may take longer than this.
+_CARD_GIT_TIMEOUT = 3
+
+
+def _describe_checkout(
+    item: dict[str, Any], wt: str, listing: Callable[[], str | None] | None = None
+) -> None:
+    """A registered card's app port (from its adopted config) and branch: main's from git, a
+    worktree's read from main's ``.git`` on your computer (``worktree._branch_shown``, sharing the
+    refresh's ``listing``). Each git asked waits :data:`_CARD_GIT_TIMEOUT` at most."""
     try:
         with config.using(worktree_config(wt)):
             from . import stack  # lazy: devmode is on the hot path
@@ -735,12 +781,14 @@ def _describe_checkout(item: dict[str, Any], wt: str) -> None:
         # the config error when invoked rather than taking down the whole TUI refresh.
         item["app_port"] = None
     try:
-        item["branch"] = subprocess.run(
-            ["git", "-C", item["path"], "rev-parse", "--abbrev-ref", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=3,
-        ).stdout.strip()
+        from . import worktree  # lazy: devmode is on the hot path
+
+        path = Path(item["path"])
+        item["branch"] = (
+            worktree._branch_shown(main_repo(), path, listing=listing, timeout=_CARD_GIT_TIMEOUT)
+            if wt
+            else worktree._branch_of(path, timeout=_CARD_GIT_TIMEOUT)
+        )
     except Exception:
         item["branch"] = ""
 
@@ -750,13 +798,27 @@ def main_repo() -> Path:
     dir's parent, so it is main even when that checkout is a worktree, which is what
     ``FOLDYARD_REPO`` names when a consumer's recipe runs in one. Everything keyed "per project"
     anchors here — the worktree registry above all: ``fy worktree add`` records a worktree under
-    main, so a lookup from inside the worktree must land on main too. Outside git, the checkout."""
+    main, so a lookup from inside the worktree must land on main too. Outside git, the checkout.
+    A bound worktree config on your computer carries its main (``Config.main``): git there would
+    read the ``.git`` file the box can write. Unbound on your computer, your computer's records
+    say (``config.placement``), and git only where none does."""
+    bound = config.bound_config()
+    if bound is not None and bound.main is not None:
+        return bound.main
     return _main_checkout(config.repo_root())
 
 
 @lru_cache(maxsize=16)
 def _main_checkout(root: Path) -> Path:
-    """Memoized per checkout: hot paths (the supervisor tick, the TUI timer) ask repeatedly."""
+    """Memoized per checkout: hot paths (the supervisor tick, the TUI timer) ask repeatedly. Where
+    your computer's records place ``root``, its main, and where they refuse, it says why and
+    exits."""
+    placed = config.placement(root)
+    if placed is not None and placed.kind != "refused":
+        return placed.main or root
+    if placed is not None:
+        print(placed.why, file=sys.stderr)
+        raise SystemExit(1)
     try:
         out = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -921,25 +983,35 @@ def worktree_config(wt: str) -> config.Config:
         bound = config.bound_config()
         if bound is not None and bound.worktree == "" and not os.environ.get("WORKTREE"):
             return bound
-        return configpin.effective(config.resolve(worktree="", repo=main_repo()))
+        cfg = config.resolve(worktree="", repo=main_repo())
+        if in_box():  # named as your computer names it, from what it baked into the box
+            cfg = dataclasses.replace(cfg, identity=config._baked_identity() or {})
+        return configpin.effective(cfg)
     # Same primary-anchor as worktree_keys(): the sibling path must key off main_repo, not the
     # (possibly worktree) active checkout, or a bound-config caller resolves the wrong dir.
     main = main_repo()
+    # Every worktree is in main's project: its state dir, port band and machine are main's, whatever
+    # its own config declares, adopted or not (config.worktree_identity) — in a box too, so the
+    # box names its stack as your computer does.
+    identity = config.worktree_identity(main)
     if in_box():
-        return configpin.effective(
-            config.resolve(worktree=wt, repo=config.worktrees_root(main) / wt)
-        )
+        cfg = config.resolve(worktree=wt, repo=config.worktrees_root(main) / wt)
+        return configpin.effective(dataclasses.replace(cfg, identity=identity))
     path = worktree_registry.checkouts(main).get(wt)
     if path is None:
         # Not a worktree the host recorded: read NOTHING from it. Resolving its path would follow a
         # box-made symlink to another checkout — and hand this worktree that checkout's adoption.
-        return config.Config(repo_root=config.worktrees_root(main) / wt, worktree=wt, toml={})
-    cfg = configpin.effective(config.resolve(worktree=wt, repo=path))
-    if cfg.toml:
-        return cfg
-    # Nothing adopted for it: it still runs nothing, but it is still the PROJECT's worktree — its
-    # state dir, port band and machine are main's, not ones named after its directory.
-    return dataclasses.replace(cfg, identity=config.identity_from(main, path))
+        return config.Config(
+            repo_root=config.worktrees_root(main) / wt,
+            worktree=wt,
+            toml={},
+            identity=identity,
+            main=main,
+        )
+    # Its main is the one whose registry it's in: never asked of git there (Config.main). Nothing
+    # adopted for it: an empty config — it runs nothing, but it is still the project's worktree.
+    cfg = config.resolve(worktree=wt, repo=path)
+    return configpin.effective(dataclasses.replace(cfg, identity=identity, main=main))
 
 
 def branches() -> list[str]:
@@ -1181,14 +1253,18 @@ def _result(ok: bool | None, name: str, good: str, bad: str) -> tuple[str, str, 
     return ("ok" if ok else "warn" if ok is None else "fail", name, good if ok else bad)
 
 
+STREAM_TIMEOUT = 600.0  # run_stream's watchdog, unless the caller has a deadline of its own
+
+
 def run_stream(
     cmd: list[str],
     on_line: Callable[[str], None],
-    timeout: float = 600.0,
+    timeout: float = STREAM_TIMEOUT,
     env: dict[str, str] | None = None,
     cwd: str | None = None,
     stdin: bytes | None = None,
     on_spawn: Callable[[subprocess.Popen], None] | None = None,
+    on_own: Callable[[str], None] | None = None,
 ) -> int:
     """Run ``cmd`` to completion, calling ``on_line(text)`` for each output line (stdout+stderr
     merged, ANSI-stripped), and return its exit code. For long-running, NON-INTERACTIVE
@@ -1197,11 +1273,14 @@ def run_stream(
     kills the process after ``timeout`` seconds so a wedged command can't hang the worker
     forever. ``stdin``, when given, is written to it and closed (the guest compose client's
     payload). ``on_spawn`` gets the process, started in a process group of its own so the
-    caller can stop it with what it started. Deliberately NOT logged to the command log: the
+    caller can stop it with what it started. ``on_own``: where this function's own lines go (it
+    couldn't start, it was killed at ``timeout``), when they aren't the process's to share
+    ``on_line`` with. Deliberately NOT logged to the command log: the
     live stream is the record, and double-logging would duplicate it under the fix output in the
     Doctor pane."""
     import threading
 
+    own = on_own or on_line
     try:
         proc = subprocess.Popen(
             cmd,
@@ -1215,12 +1294,14 @@ def run_stream(
             process_group=0 if on_spawn else None,
         )
     except Exception as e:
-        on_line(f"✗ {e}")
+        own(f"✗ {e}")
         return 127
     if on_spawn:
         on_spawn(proc)
     if stdin is not None:
-        return _run_stream_fed(proc, stdin, on_line, timeout, own_group=on_spawn is not None)
+        return _run_stream_fed(
+            proc, stdin, on_line, timeout, own_group=on_spawn is not None, on_own=own
+        )
     timer = threading.Timer(timeout, proc.kill)
     timer.start()
     rc = 127
@@ -1236,7 +1317,7 @@ def run_stream(
     finally:
         timer.cancel()
     if rc < 0:
-        on_line(f"✗ process killed after {int(timeout)}s (timeout)")
+        own(f"✗ process killed after {int(timeout)}s (timeout)")
     return rc
 
 
@@ -1247,6 +1328,7 @@ def _run_stream_fed(
     timeout: float,
     *,
     own_group: bool = False,
+    on_own: Callable[[str], None] | None = None,
 ) -> int:
     """:func:`run_stream`'s loop for a process fed ``stdin`` from a thread: a payload bigger than a
     pipe's buffer must not block the read of what the process says about it."""
@@ -1277,24 +1359,58 @@ def _run_stream_fed(
     finally:
         timer.cancel()
     if rc < 0:
-        on_line(f"✗ process killed after {int(timeout)}s (timeout)")
+        (on_own or on_line)(f"✗ process killed after {int(timeout)}s (timeout)")
     return rc
 
 
-def stop_group(proc: subprocess.Popen) -> None:
-    """End a process started in a process group of its own, with what it started."""
-    import signal
+# How long a process group gets to end on its SIGTERM before it is killed (`stop_group`).
+_STOP_GRACE = 10.0
 
-    for sig, patience in ((signal.SIGTERM, 10.0), (signal.SIGKILL, 5.0)):
-        try:
-            os.killpg(proc.pid, sig)
-        except OSError:
-            return
-        try:
-            proc.wait(patience)
-            return
-        except subprocess.TimeoutExpired:
-            continue
+
+def stop_group(proc: subprocess.Popen) -> None:
+    """End a process started in a process group of its own, with what it started: a SIGTERM, then
+    a SIGKILL for whatever is still in the group after :data:`_STOP_GRACE` seconds, or at once on
+    a second interrupt (Ctrl-C again). The group outlives its leader when a member ignores the
+    SIGTERM, and its id can't be reused while it has one, so it is still the group asked about."""
+    import contextlib
+    import signal
+    import time
+
+    group = proc.pid
+    try:
+        os.killpg(group, signal.SIGTERM)
+    except OSError:  # no member left
+        return
+    # A stopped group (Ctrl-Z, a debugger) only runs its SIGTERM handlers once continued.
+    with contextlib.suppress(OSError):
+        os.killpg(group, signal.SIGCONT)
+    deadline = time.monotonic() + _STOP_GRACE
+    try:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(_STOP_GRACE)
+        while _has_members(group) and time.monotonic() < deadline:
+            time.sleep(0.05)
+    except (KeyboardInterrupt, SystemExit):  # asked again: the interrupt already on its way
+        pass
+    try:
+        os.killpg(group, signal.SIGKILL)
+    except OSError:  # all gone
+        return
+    deadline = time.monotonic() + 5.0  # for whoever adopted an orphan to reap it
+    with contextlib.suppress(subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit):
+        proc.wait(5.0)
+        while _has_members(group) and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+
+def _has_members(group: int) -> bool:
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:  # one we may not signal (EPERM) is still a member
+        return True
+    return True
 
 
 def host_command() -> list[str]:
@@ -1325,12 +1441,27 @@ def _config_pin_check() -> tuple[str, str, str]:
             "nothing adopted yet — your computer runs nothing for this checkout; `fy config "
             "diff`, then `fy config adopt` (`fy up` also asks)",
         )
+    unread = drift.refused_note()
+    # A worktree's own [project].name and the rest of its identity keys aren't read (it is always
+    # main's project): an adoption from before that rule, or one that came along, says so here.
+    unnamed = configpin.identity_note(cfg.toml, cfg.identity)
     return _result(
-        True if not drift.changed else None,  # None ⇒ WARN: safe posture, outstanding decision
+        # None ⇒ WARN: safe posture, outstanding decision (or a file in it that isn't read)
+        True if not (drift.changed or unread or unnamed) else None,
         "adopted config",
         f"foldyard.toml matches what the host runs ({drift.tree_digest()})",
-        "the checkout's foldyard.toml differs from the copy the host RUNS — `fy config diff`, "
-        "then `fy config adopt` or `fy config revert`",
+        (
+            "the checkout's foldyard.toml differs from the copy the host RUNS — `fy config diff`, "
+            "then `fy config adopt` or `fy config revert`"
+            if drift.changed
+            else "matches what the host runs"
+        )
+        + (f"; {unread}" if unread else "")
+        + (
+            f"; {unnamed} (a rename on this branch takes effect once main adopts it)"
+            if unnamed
+            else ""
+        ),
     )
 
 
@@ -1338,20 +1469,43 @@ def _worktree_registry_check() -> tuple[str, str, str]:
     """Doctor row: worktree checkouts the host has NO record of (:mod:`foldyard.worktree_registry`)
     and therefore runs nothing for — no daemons, no git heal. WARN, naming each and the verb that
     registers it, so a worktree that went quiet (every one did, once, when the registry landed)
-    says why instead of looking broken."""
+    says why instead of looking broken. One a box made (:mod:`foldyard.boxworktree`) is meant to be
+    unregistered: named, not warned about — by the box's own marker, so it says whose word it is."""
     main = main_repo()
+    # Mounted, a root on another project's files bridges the two VMs: machine.ensure, recreate
+    # and the stack refuse, and this says what to change.
+    if why := config.mount_conflict(main, config.worktrees_root(main)):
+        return _result(False, "worktrees", "", why)
     try:
         known = worktree_registry.checkouts(main)
-        stray = worktree_registry.unregistered(main, config.worktrees_root(main))
+        from . import boxworktree
+
+        box_made = [n for n in boxworktree.names(main) if n not in known]
+        stray = [
+            n
+            for n in worktree_registry.unregistered(main, config.worktrees_root(main))
+            if n not in box_made
+        ]
     except OSError as e:  # pragma: no cover — unreadable state dir
         return _result(None, "worktrees", "", f"couldn't read the worktree registry: {e}")
+    # The box names those dirs: shown with their control characters as escapes (the TUI's doctor
+    # tab shows this row too).
+    box_made, stray = [printable(n) for n in box_made], [printable(n) for n in stray]
     fixes = "; ".join(f"`fy worktree add {n}`" for n in stray)
+    # A record your computer couldn't read, or that doesn't stand, claims nothing: said here, in
+    # the doctor of each project it concerns alone, never fatal (config._records).
+    skipped = list(config.record_problems(main))
     return _result(
-        True if not stray else None,
+        True if not (stray or skipped) else None,
         "worktrees",
-        f"{len(known)} registered",
-        f"not registered, so your computer runs nothing for them: {', '.join(stray)} — {fixes}",
-    )
+        f"{len(known)} registered"
+        + (f"; made in a box (by its own word): {', '.join(box_made)}" if box_made else ""),
+        "; ".join(
+            ([f"not registered, so your computer runs nothing for them: {', '.join(stray)} — "
+              f"{fixes}"] if stray else [])
+            + skipped
+        ),
+    )  # fmt: skip
 
 
 def _port_pool_check() -> Iterable[tuple[str, str, str]]:
@@ -1493,12 +1647,14 @@ def doctor(deep: bool = False):
     # mount, so both are yielded before the split rather than duplicated into each branch.
     yield from _version_window_check()
     yield from _git_config_check()
+    yield from _private_check()
     yield from _shadow_volume_check()
     yield from _box_shadow_check()
     yield from _engine_refused_check()
     yield from _stack_shadow_check()
     yield from _stack_env_override_check()
     yield from _stack_container_env_check()
+    yield from _stack_lapse_check()
     yield from _disk_headroom_check()
 
     if in_box():
@@ -1630,7 +1786,7 @@ def _shadow_volume_check():
     import textwrap
 
     listed = textwrap.fill(
-        ", ".join(f'"{d}"' for d in exposed),
+        ", ".join(f'"{printable(d)}"' for d in exposed),  # the box names the dirs in the checkout
         width=88,
         initial_indent=" " * 10,
         subsequent_indent=" " * 10,
@@ -1773,11 +1929,174 @@ def _box_shadow_check():
 
 def active_project() -> str:
     """The compose project name for the ACTIVE checkout — ``<prefix>`` for main, ``<prefix>-<wt>``
-    for a worktree, matching what ``stack`` labels containers with. Derived from config alone so
-    doctor never calls ``stack.resolve()``, which would provision a VM on a read-only path."""
+    for a worktree, matching what ``stack`` labels containers with (a ``/`` in the worktree name
+    as ``-``, as ``stack._context`` has it). Derived from config alone, so the doctor rows that
+    only need the name don't resolve the stack; the lapse row's drift verdict does, read-only
+    (``stack.resolve(no_machine=True)`` never provisions a VM)."""
     worktree = config.active_worktree()
     prefix = config.project_prefix()
-    return f"{prefix}-{worktree}" if worktree else prefix
+    return f"{prefix}-{worktree.replace('/', '-')}" if worktree else prefix
+
+
+def stack_lapse() -> dict | None:
+    """The record of a TTL lapse that changed what this checkout's stack should run
+    (``config.stack_lapse_file``), or None: ``lapsed``, ``[{switch, level, label, at[, lowered]}]``,
+    and ``since``, when it was last written (unix seconds; what a clearer compares,
+    :func:`clear_stack_lapse`). Whether the stack has caught up isn't in it: `fy doctor` asks the
+    drift verdict for that (:func:`_stack_lapse_check`).
+
+    On your computer only the host's own record counts: the mirror is in the checkout, so the box
+    can write it. In the box, the copy the host put there."""
+    raw = read().get("stack_lapse") if in_box() else _load(config.stack_lapse_file())
+    if not isinstance(raw, dict):
+        return None
+    lapsed = [e for e in raw.get("lapsed") or [] if isinstance(e, dict)]
+    since = raw.get("since")
+    if not lapsed or not isinstance(since, int | float):
+        return None
+    return {"lapsed": lapsed, "since": float(since)}
+
+
+@contextlib.contextmanager
+def _lapse_lock() -> Iterator[None]:
+    """Held by the record's two writers, around a file read and write and nothing else (never an
+    engine or compose call): the supervisor adding a lapse, and `fy up`, a mode change or
+    `fy doctor` clearing one. So a clear never removes a lapse recorded after it read, and a
+    lapse never writes back one just cleared."""
+    path = config.stack_lapse_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path.with_name(path.name + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def record_stack_lapse(expired: dict[str, str], lowered: dict[str, str]) -> list[dict]:
+    """Note a TTL lapse that changes what this checkout's stack should run: the levels that
+    expired and any switch lowered with them, each in its plugin's own words. Added to a standing
+    record: another switch's entry stays unless its level is on again, and the same switch's is
+    replaced. The supervisor's, before it writes the mode back (so a supervisor that dies between
+    the two finds the lapse again). Returns the entries it added, written or not. Host only;
+    best-effort."""
+    import time
+
+    blurbs = mode_blurb()
+    at = _iso(now())
+    entries = [
+        {"switch": a, "level": r, "label": blurbs.get((a, r), ""), "at": at}
+        | ({"lowered": True} if a in lowered else {})
+        for a, r in {**expired, **lowered}.items()
+    ]
+    path = config.stack_lapse_file()
+    try:
+        with _lapse_lock():
+            mode = read(apply_expiry=False)["mode"]
+            standing = [
+                e
+                for e in (stack_lapse() or {}).get("lapsed", [])
+                if e.get("switch") not in {**expired, **lowered}
+                and mode.get(e.get("switch")) != e.get("level")
+            ]
+            record = {"lapsed": standing + entries, "since": time.time()}
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps(record, indent=2) + "\n")
+            os.replace(tmp, path)
+    except OSError:
+        pass
+    return entries
+
+
+def clear_stack_lapse(seen: dict | None) -> None:
+    """Drop this checkout's lapse record, if it's still the one ``seen`` (what
+    :func:`stack_lapse` returned before the caller looked at the stack): `fy up` or a mode
+    change's reconcile just brought the running stack in line with the mode it read, or
+    `fy doctor`'s verdict found it in line. A lapse recorded since is newer than that, so it
+    stays. A no-op in the box, which can't write your computer's state (and reads only the
+    mirror's copy). Best-effort."""
+    if seen is None or in_box():
+        return
+    try:
+        with _lapse_lock():
+            current = stack_lapse()
+            if current is not None and current["since"] == seen["since"]:
+                config.stack_lapse_file().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+# What brings a running stack in line after a lapse: `fy up` recreates what the lapsed level
+# shaped, then removes the services only it wanted (stack._dropped_mode_services), and a mode change
+# does the same. `fy down` for a stack you'd rather stop: only an emulator a level started may be
+# running, and `fy up` would start the whole stack.
+LAPSE_FIX = "`fy up` brings it in line (or `fy down` stops it)"
+
+
+def lapse_message(entries: list[dict], running: bool = True) -> str:
+    """What a lapse left in the stack and how to bring it in line, in one line — the doctor row's
+    and (``running=False``: the supervisor doesn't ask whether the stack runs) the notification's
+    body. Each level in its plugin's own words (its ``fy mode`` blurb), and a switch lowered along
+    with an expired one named as that."""
+
+    def named(group: list[dict]) -> str:
+        return "; ".join(
+            f"{printable(str(e.get('switch')))}={printable(str(e.get('level')))}"
+            + (f" ({printable(str(e['label']))})" if e.get("label") else "")
+            for e in group
+        )
+
+    expired = [e for e in entries if not e.get("lowered")]
+    lowered = [e for e in entries if e.get("lowered")]
+    them = "they" if len(entries) > 1 else "it"
+    if not expired:  # the expired level is on again; what was lowered with it isn't
+        what = f"{named(lowered)}: lowered when a time limit ran out"
+    else:
+        its, it = ("its time limit", "it") if len(expired) == 1 else ("their time limits", "they")
+        with_it = f", and {named(lowered)} was lowered with {it}" if lowered else ""
+        what = f"{named(expired)}: {its} ran out{with_it}"
+    if running:
+        return f"{what}, but the running stack still has what {them} set up — {LAPSE_FIX}"
+    return f"{what}; if the stack is running, it still has what {them} set up — {LAPSE_FIX}"
+
+
+def _stack_lapse_check():
+    """Doctor row: a TTL lapse (:func:`stack_lapse`) the running stack hasn't caught up with,
+    with how to bring it in line. Whether it has is the stack scope's drift verdict, asked here
+    and only while there's a record (what `fy state` shows, and what `fy up` would recreate):
+    drift says so, a verdict that can't be had keeps the row without claiming the stack runs, and
+    a stack in line (or down) reads ✓ once on your computer, which drops the record. The box can't
+    drop it (its copy is the mirror's), so there the row just goes until your computer does. Not
+    for a level that's on again. The supervisor never reconciles the stack itself, so this and its
+    notification are how you hear of it, on your computer and in the box.
+
+    The verdict rests on what the engine's labels and the compose render say, and the box can
+    shape both: it may hide the row, or clear the record. That's acceptable only because the row
+    is advisory: the token service stopped with the lapse, so nothing new is granted either way.
+    WARN, for the same reason."""
+    from . import reconcile
+
+    record = stack_lapse()
+    if record is None:
+        return
+    state = read()
+    entries = [e for e in record["lapsed"] if state["mode"].get(e.get("switch")) != e.get("level")]
+    if not entries:
+        clear_stack_lapse(record)
+        return
+    name = "stack after a time limit"
+    if not in_box():  # the box's doctor skips placeholders, and fy tui runs on your computer
+        yield ("running", name, "")  # the verdict renders the stack (bounded): let a UI spin
+    try:
+        verdict = {row.status for row in reconcile.StackScope().rows(state)}
+    except Exception:  # a doctor row never takes the report down: it just can't say
+        verdict = {"unknown"}
+    if verdict <= {"ok"}:
+        if not in_box():  # resolves the placeholder, once: the record goes with it
+            clear_stack_lapse(record)
+            yield _result(True, name, "the stack has caught up with the mode", "")
+        return
+    yield _result(None, name, "", lapse_message(entries, running="drift" in verdict))
 
 
 def _engine_refused_check():
@@ -1980,6 +2299,23 @@ def _git_config_check():
     )
 
 
+def _private_check():
+    """A private setup (``[project].private``, ADR-0037): git must see none of foldyard's files.
+    fail = git tracks one (the next push carries it); warn = one git would show, or foldyard's
+    block in ``.gitignore``. No row for an ordinary setup."""
+    if not config.private():
+        return
+    from . import privatecfg
+
+    # The checkout doctor runs in, never main from a worktree: each has its own index, and a file
+    # force-added in a worktree is in that branch's next push.
+    fails, warns = privatecfg.problems(config.repo_root())
+    if fails or warns:
+        yield ("fail" if fails else "warn", "private setup", "; ".join([*fails, *warns]))
+        return
+    yield ("ok", "private setup", "git sees none of foldyard's files")
+
+
 # ── box git is foldyard's shim (ADR-0021) ─────────────────────────────────────────────────────
 # Every box-side git protection — the per-kernel index split, the ref checks under git's own
 # lock, the host-operation guard — lives in the shim the bootstrap writes to /usr/local/bin/git
@@ -2168,7 +2504,7 @@ def _stack_shadow_check():
         yield _result(True, "stack shadowing", f"{n} container{'' if n == 1 else 's'} clean", "")
         return
     lines = "\n".join(
-        f"          {rel}  →  {', '.join(sorted(set(svcs)))}"
+        f"          {printable(rel)}  →  {', '.join(sorted(set(svcs)))}"  # the box names `rel`
         for rel, svcs in sorted(exposed.items())
     )
     n = len(exposed)
@@ -2671,7 +3007,7 @@ def _monitor_events_check():
     its cursor (no ssh here). Stale = the supervisor isn't pulling (`fy host restart`)."""
     import time
 
-    from . import monitorlog, monitorstore
+    from . import monitorevidence, monitorlog, monitorstore
 
     cur = monitorlog.Cursor.load()
     age = time.time() - cur.pulled if cur.pulled else None
@@ -2681,15 +3017,17 @@ def _monitor_events_check():
     if cur.forged:
         why = f"{cur.forged} spool lines failed their signature — something altered them in transit"
     elif cur.error:
-        why = f"the last pull failed: {cur.error}"
+        why = f"the last pull failed: {monitorlog.printable(cur.error)}"
     elif age is None:
         why = "nothing pulled yet — is the supervisor running? `fy host`"
     elif age > 60:
         why = f"last pull {age:.0f}s ago — is the supervisor running? `fy host`"
+    elif monitorstore.index_note():
+        why = monitorlog.printable(monitorstore.index_note())
     elif budget_note:
         why = budget_note
     else:
-        why = ""
+        why = monitorevidence.note()
     if crossed:  # what the box did, before how the pull is doing
         why = f"{crossed}; `fy monitor` shows them" + (f" — and {why}" if why else "")
     yield _result(
@@ -3009,7 +3347,8 @@ def main(argv: list[str]) -> int:
         for ws in workspaces():
             stack = "engine?" if ws["containers"] is None else f"{ws['containers']} containers"
             box = "devbox up" if ws["devbox"] else "no devbox"
-            print(f"  {ws['name']:<16} {ws['branch']:<28} {stack:<16} {box}   {ws['path']}")
+            name, branch, path = (printable(ws[k]) for k in ("name", "branch", "path"))
+            print(f"  {name:<16} {branch:<28} {stack:<16} {box}   {path}")
         return 0
     raise SystemExit(
         f"usage: foldyard mode [show|set switch=value… [ttl=…]|env|doctor [deep]|clock|"

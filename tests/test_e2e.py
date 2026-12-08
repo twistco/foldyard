@@ -5,7 +5,7 @@ Unlike the golden/mocked tests, this runs the engine for real — `foldyard up` 
 image, pulls postgres, and the test queries the DB across the compose network. It is OPT-IN:
 skipped unless FOLDYARD_E2E=1 AND an engine is reachable (it pulls images + builds, ~minutes).
 Run it where foldyard has an engine — the dev box (the rootless machine socket), a nested
-podman host (see DEVELOPMENT.md), or CI's `lima-host-e2e` job, where the VM is created once before
+podman host (see docs/dev/testing.md), or CI's `lima-host-e2e` job, where the VM is created once before
 pytest and its socket handed to THIS test's engine helpers as CONTAINER_HOST — never DOCKER_HOST,
 which the CLI would take as "socket pre-exported" and skip `machine.ensure` — so `foldyard up`
 here runs the REAL host path (machine ensure → adopt gate → supervisor → compose). It namespaces
@@ -39,6 +39,62 @@ _IN_BOX = os.environ.get("IN_DEVBOX") == "1"
 PROJECT = "fyex"  # the example's [project].prefix
 NETWORK = f"{PROJECT}_default"  # compose's default network for that project
 API_DB_URL = "http://api:8080/db"  # the api service (in-network) + the DB-wiring endpoint
+
+# The host tier's checkout, under your home: ONE path for every example copy a host-tier run makes.
+# The compose client runs in the VM (since 0.16.0), so the checkout must be one the VM mounts, and
+# a VM mounts only the checkout it was created from and that checkout's worktrees root. With every
+# copy at this path, and the CI jobs creating the first VM from it too (foldyard-e2e.yml, held to
+# it by tests/test_e2e_workflow.py), whichever module (re)created the VM, it mounts the next one's.
+# In a box (the live-e2e topology) the client runs there, and a per-test copy is fine.
+HOST_TIER = "fy-e2e/host-tier"
+
+
+def host_checkout() -> Path:
+    """The host tier's one checkout (:data:`HOST_TIER`); its worktrees root is beside it,
+    ``<checkout>-worktrees``, as foldyard derives it."""
+    return Path.home() / HOST_TIER / "example"
+
+
+def _emptied(d: Path) -> None:
+    """``d`` there and empty, never removed: the VM shares the host tier's checkout and worktrees
+    root by path, and a share whose directory was replaced reads stale. What can't be removed (a
+    file a container made under an id that isn't yours) fails here by name, not later as a stray
+    file in the next copy's first commit."""
+    d.mkdir(parents=True, exist_ok=True)
+    for child in d.iterdir():
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            child.unlink(missing_ok=True)
+    left = sorted(str(c) for c in d.iterdir())
+    assert not left, (
+        f"couldn't empty {d} for a fresh example copy: {left[:5]} — most likely a file a "
+        f"container made under an id that isn't yours. Remove it yourself (`sudo rm -rf {d}/*`), "
+        "then run again."
+    )
+
+
+def fresh_example(dst: Path, extra_toml: str = "") -> Path:
+    """``dst`` holding a fresh, committed git copy of example/ (foldyard's main_repo() shells
+    git), with ``extra_toml`` appended to its foldyard.toml. ``dst`` and its worktrees root are
+    emptied first, in place (:func:`_emptied`), and on your computer so is what it keeps by that
+    path (its adoptions, its worktree registry): an earlier copy at the same path left them."""
+    if not _IN_BOX:
+        e2e_adoptions.forget_checkout_state(dst)
+    for d in (dst, Path(f"{dst}-worktrees")):
+        _emptied(d)
+    shutil.copytree(EXAMPLE, dst, dirs_exist_ok=True)
+    if extra_toml:
+        with (dst / "foldyard.toml").open("a") as fh:
+            fh.write(extra_toml)
+    subprocess.run(["git", "init", "-q"], cwd=str(dst), check=True)
+    subprocess.run(["git", "add", "-A"], cwd=str(dst), check=True)
+    subprocess.run(
+        ["git", "-c", "user.email=e2e@foldyard", "-c", "user.name=e2e", "commit", "-qm", "init"],
+        cwd=str(dst),
+        check=True,
+    )
+    return dst
 
 
 def _engine() -> str:
@@ -96,22 +152,63 @@ def _foldyard(
     registers no podman connection either. Inherited, it reached the supervisor `fy up` starts
     and hid a reconcile that derived no socket of its own; the CLI must find the
     VM's socket itself. In a box it is the box's own engine selection, kept."""
-    env = _engine_env()
-    if not _IN_BOX:
-        env.pop("CONTAINER_HOST", None)
     return subprocess.run(
         [sys.executable, "-m", "foldyard", *args],
         cwd=str(repo),
-        env={
-            **env,
-            "FOLDYARD_REPO": str(repo),
-            "FOLDYARD_ENGINE": _engine(),
-            **(env_extra or {}),
-        },
+        env=_cli_env(repo, env_extra),
         capture_output=True,
         text=True,
         timeout=timeout,
     )
+
+
+def _cli_env(repo: Path, env_extra: dict[str, str] | None = None) -> dict[str, str]:
+    """The real CLI's environment (see :func:`_foldyard`)."""
+    env = _engine_env()
+    if not _IN_BOX:
+        env.pop("CONTAINER_HOST", None)
+    return {**env, "FOLDYARD_REPO": str(repo), "FOLDYARD_ENGINE": _engine(), **(env_extra or {})}
+
+
+def _followed_logs(repo: Path) -> tuple[list[str], str, int]:
+    """`fy logs` (which follows) until it has relayed a line, then Ctrl-C as the terminal sends it
+    (to the whole foreground group): the lines it printed, its stderr and its exit code."""
+    import signal
+    import threading
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "foldyard", "logs"],
+        cwd=str(repo),
+        env=_cli_env(repo),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    lines: list[str] = []
+    arrived = threading.Event()
+
+    def read() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            lines.append(line)
+            arrived.set()
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    try:
+        # Through a pipe, podman-compose's print()s sit in a block buffer unless it is told not to.
+        assert arrived.wait(120), "fy logs relayed nothing while it followed"
+    finally:
+        os.killpg(proc.pid, signal.SIGINT)
+        try:
+            proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            raise
+    reader.join(timeout=10)
+    return lines, proc.stderr.read(), proc.returncode
 
 
 def _adopt_on_host(repo: Path, env_extra: dict[str, str] | None = None) -> None:
@@ -131,16 +228,9 @@ def _adopt_on_host(repo: Path, env_extra: dict[str, str] | None = None) -> None:
 @pytest.fixture
 def example_repo(tmp_path):
     """A throwaway git copy of example/ (foldyard's main_repo() shells git), so up/down never
-    touch the committed tree. Tears the stack down even if the test body fails mid-way."""
-    dst = tmp_path / "example"
-    shutil.copytree(EXAMPLE, dst)
-    subprocess.run(["git", "init", "-q"], cwd=str(dst), check=True)
-    subprocess.run(["git", "add", "-A"], cwd=str(dst), check=True)
-    subprocess.run(
-        ["git", "-c", "user.email=e2e@foldyard", "-c", "user.name=e2e", "commit", "-qm", "init"],
-        cwd=str(dst),
-        check=True,
-    )
+    touch the committed tree: the host tier's one checkout on your computer (:data:`HOST_TIER`).
+    Tears the stack down even if the test body fails mid-way."""
+    dst = fresh_example(tmp_path / "example" if _IN_BOX else host_checkout())
     _adopt_on_host(dst)
     yield dst
     _foldyard(["down"], dst, timeout=180)  # belt-and-suspenders if the body raised early
@@ -182,6 +272,16 @@ def test_example_stack_up_serves_then_down(example_repo):
     state = _foldyard(["state"], example_repo, timeout=60)
     assert "match the rendered config" in state.stdout, state.stdout + state.stderr
 
+    # What the stack prints is relayed a line at a time with its control sequences stripped (its
+    # own colour too), and the terminal's Ctrl-C ends the follow without a traceback: not fy's, and
+    # not the compose client's (it runs in a process group of its own, so the Ctrl-C reaches fy
+    # alone, which stops relaying before it stops the client).
+    lines, err, rc = _followed_logs(example_repo)
+    assert not [line for line in lines if "\x1b" in line], lines
+    # Nor the interpreter aborting at shutdown under a relay still printing.
+    assert "Traceback" not in err and "Fatal Python error" not in err, err
+    assert rc >= 0, f"ended by signal {-rc}: {err}"
+
     down = _foldyard(["down"], example_repo, timeout=180)
     assert down.returncode == 0, down.stderr
     remaining = subprocess.run(
@@ -199,16 +299,8 @@ def test_example_stack_up_serves_then_down(example_repo):
 @pytest.fixture
 def example_with_worktree(tmp_path):
     """A throwaway example repo plus a real sibling Git worktree, mirroring the host layout."""
-    main = tmp_path / "example"
-    shutil.copytree(EXAMPLE, main)
-    subprocess.run(["git", "init", "-q"], cwd=str(main), check=True)
-    subprocess.run(["git", "add", "-A"], cwd=str(main), check=True)
-    subprocess.run(
-        ["git", "-c", "user.email=e2e@foldyard", "-c", "user.name=e2e", "commit", "-qm", "init"],
-        cwd=str(main),
-        check=True,
-    )
-    wt_root = tmp_path / "example-worktrees"
+    main = fresh_example(tmp_path / "example" if _IN_BOX else host_checkout())
+    wt_root = Path(f"{main}-worktrees")
     feat = wt_root / "feat"
     subprocess.run(["git", "-C", str(main), "worktree", "add", "-b", "feat", str(feat)], check=True)
     env = {"FOLDYARD_WORKTREES_ROOT": str(wt_root)}

@@ -3,9 +3,9 @@
 Distributed via `uv tool install` (ADR-0012), so `foldyard` is an on-PATH entry point
 with its own per-machine venv — typer/textual live there, off the shared repo mount.
 
-Step-1 surface: the host-side posture substrate. Engine verbs (up/down/nuke/ps/logs/
-shell/box/verify/worktree/machine/transcripts) are ported from the `just` recipes in
-later steps and will carry real typed options.
+Every verb is declared here: the host-side posture substrate and the engine verbs (up/
+down/nuke/ps/logs/shell/box/verify/worktree/machine/transcripts), ported from the `just`
+recipes.
 
 Each command's heavy imports are LAZY (inside the function): typer itself loads on
 every invocation (incl. the per-recipe `foldyard env` hot path), but Textual — a
@@ -199,19 +199,58 @@ def _resolve_worktree(
     run from inside a worktree would write MAIN's posture while the stack acts on the worktree — the
     "changing mode changes both" footgun. Resolve it here (host only — the box already exports
     ``WORKTREE``) and export it into the process env so config + every child ``foldyard`` agree.
-    Best-effort: a non-git dir leaves it unset, silently."""
+    Best-effort: a non-git dir leaves it unset, silently.
+
+    On your computer the checkout comes from your computer's records (``config.placement_here``),
+    and where they refuse (a worktree made outside fy, a repository inside a checkout, a
+    registered worktree whose ``.git`` was broken…) a project verb is refused, saying why —
+    ``WORKTREE`` set or not: it only picks which registered worktree to act on, from a place fy
+    acts in. Help and the project-free verbs are resolved without the records."""
+    from . import config
+
+    path, is_help = _command_path(ctx)
+    project_free = is_help or any(path[: len(free)] == free for free in _PROJECT_FREE)
+    if project_free:
+        # Help and the project-free verbs act on no project: resolved without your computer's
+        # records (config.unplaced), which are every adopted project's to read.
+        with config.unplaced():
+            _front_door(ctx, path, project_free=True)
+    else:
+        _front_door(ctx, path, project_free=False)
+
+
+def _front_door(ctx: typer.Context, path: tuple[str, ...], *, project_free: bool) -> None:
+    """:func:`_resolve_worktree`'s work, for the verb at ``path``."""
     import os
     import sys
 
     from . import compat, config
 
-    path, is_help = _command_path(ctx)
-    project_free = is_help or any(path[: len(free)] == free for free in _PROJECT_FREE)
+    placed = None if config.in_box() or project_free else config.placement_here()
+    if placed is not None and placed.within is not None and path == ("box", "exec"):
+        # A git hook's dispatch from a worktree made outside fy inside a main checkout (Claude
+        # Code's `.claude/worktrees/<x>`): refused, a commit there would fail or skip its checks.
+        # Main's box sees this path as it is, and exec names nothing from the worktree's config,
+        # so it runs there as from main — main's config, main's box, whatever `FOLDYARD_REPO` (the
+        # hook's: the worktree) or `WORKTREE` said. Only `within`, the records' main, is used.
+        os.environ["FOLDYARD_REPO"] = str(placed.within)
+        os.environ["WORKTREE"] = ""
+        config.clear_caches()
+        placed = config.placement_here()
+    if placed is not None and placed.kind == "refused" and not project_free:
+        print(placed.why, file=sys.stderr)
+        raise typer.Exit(1)
+    if not (project_free or config.in_box()):
+        config.pin_placement(placed)  # what every reader in this verb sees, whatever lands later
     if not (project_free or config.in_box() or config.in_project()):
         print(_NOT_A_PROJECT, file=sys.stderr)
         raise typer.Exit(1)
     try:
-        if not (config.in_box() or os.environ.get("WORKTREE")):
+        if placed is not None and placed.kind != "refused" and not os.environ.get("WORKTREE"):
+            os.environ["WORKTREE"] = placed.name
+        elif not (project_free or config.in_box() or os.environ.get("WORKTREE")):
+            # Not for help or a project-free verb: they act on no worktree, and git's answer is
+            # the box's to shape.
             try:
                 from . import stack
 
@@ -281,15 +320,33 @@ def init(
         "--with",
         help="write these blocks uncommented: claude, codex, copilot, vscode (repeat/comma)",
     ),
+    private: bool = typer.Option(
+        False,
+        "--private",
+        help="for a project that doesn't use foldyard: git sees none of its files in this clone",
+    ),
 ) -> None:
     """Scaffold a commented, locked-down foldyard.toml (lima, VM firewall on) — then `fy box up`.
 
     The template is the guide: it starts stack-less and safe, with agents + the full feature set
     commented, and the header explains the order to uncomment them. No interactive wizard.
     `--with claude,vscode` writes those blocks already uncommented, so the first `fy box up`
-    creates the box with them instead of a later adopt + recreate."""
+    creates the box with them instead of a later adopt + recreate.
+
+    `--private` is for contributing to a project that doesn't use foldyard: the files go
+    untracked, hidden by the clone's own .git/info/exclude, worktrees get their copy from your
+    computer, and the agent is told. On a clone set up the usual way, it converts that setup,
+    keeping your foldyard.toml. `fy docs private-config` has the detail."""
+    import sys
+    from pathlib import Path
+
+    from . import config
     from . import init as init_mod
 
+    # Not inside another project's checkout, nor around one (config.nesting_conflict).
+    if why := config.nesting_conflict(Path(path).resolve()):
+        print(f"✗ {why}", file=sys.stderr)
+        raise typer.Exit(1)
     raise typer.Exit(
         init_mod.init(
             path=path,
@@ -299,6 +356,7 @@ def init(
             disk=disk,
             force=force,
             blocks=with_ or [],
+            private=private,
         )
     )
 
@@ -322,11 +380,25 @@ def prereq(
     raise typer.Exit(prereq_mod.run(fetch=fetch))
 
 
+def _verbose_option():
+    return typer.Option(
+        False, "--verbose", "-v", help="show image build output as it comes, not only its log"
+    )
+
+
+def _builds_shown(verbose: bool) -> None:
+    if verbose:
+        from . import buildlog
+
+        buildlog.stream_builds_live()
+
+
 @app.command()
-def up() -> None:
+def up(verbose: bool = _verbose_option()) -> None:
     """Build + start the whole stack; show status."""
     from . import stack
 
+    _builds_shown(verbose)
     raise typer.Exit(stack.up())
 
 
@@ -336,10 +408,12 @@ def build(
     profile: list[str] = typer.Option(
         None, "--profile", "-p", help="compose profile(s) to include"
     ),
+    verbose: bool = _verbose_option(),
 ) -> None:
     """Build compose services with native Podman locally or Docker Compose in CI."""
     from . import stack
 
+    _builds_shown(verbose)
     raise typer.Exit(stack.build(service or [], extra_profiles=profile or None))
 
 
@@ -378,11 +452,16 @@ def ps() -> None:
 
 
 @app.command()
-def logs(svc: list[str] = typer.Argument(None, help="service name(s) to narrow to")) -> None:
+def logs(
+    svc: list[str] = typer.Argument(None, help="service name(s) to narrow to"),
+    timestamps: bool = typer.Option(
+        True, "--timestamps/--no-timestamps", help="each line's time, in front of its service"
+    ),
+) -> None:
     """Follow stack logs (optionally a single service)."""
     from . import stack
 
-    raise typer.Exit(stack.logs(svc or []))
+    raise typer.Exit(stack.logs(svc or [], timestamps=timestamps))
 
 
 @app.command()
@@ -512,6 +591,9 @@ def ls(
         False, "--verbose", "-v", help="list each leftover adoption, not only how many"
     ),
     here: bool = typer.Option(False, "--here", hidden=True, help="this project's engine side"),
+    features: bool = typer.Option(
+        False, "--features", help="each project's use of foldyard's features, newest first"
+    ),
 ) -> None:
     """Every foldyard project on your computer, and what needs attention.
 
@@ -521,7 +603,9 @@ def ls(
     a stopped VM is reported, never started; `fy prune` forgets the adoptions."""
     from . import projects
 
-    raise typer.Exit(projects.ls(here_only=here, as_json=as_json, verbose=verbose))
+    raise typer.Exit(
+        projects.ls(here_only=here, as_json=as_json, verbose=verbose, features=features)
+    )
 
 
 @app.command("prune")
@@ -675,7 +759,8 @@ monitor_app = typer.Typer(
     name="monitor",
     help="What the guest monitor recorded: processes, connections, selected files (your "
     "computer).\n\nBare `fy monitor` shows the recent events, `--since`/`--until` any stretch the "
-    "store still holds; `fy monitor hook` sends them on to a file, a program or a URL, and "
+    "store still holds; `fy monitor evidence` what was kept around a step out of a container; "
+    "`fy monitor hook` sends them on to a file, a program or a URL, and "
     "`fy monitor check` verifies a file a hook wrote.",
     invoke_without_command=True,
 )
@@ -780,6 +865,12 @@ def hook_add(
     worktrees: list[str] | None = typer.Option(
         None, "--worktree", "-w", help="only these worktrees"
     ),
+    gzip: bool = typer.Option(
+        False, "--gzip", help="a file hook: compress each line (the file's name ends in .gz)"
+    ),
+    max_mb: int = typer.Option(
+        0, "--max-mb", help="a file hook: past this size, move the file aside and begin a new one"
+    ),
 ) -> None:
     """Add a hook: `--to-box`, `--file PATH`, `--url URL`, or `-- /abs/program args…` — one.
 
@@ -802,6 +893,8 @@ def hook_add(
             who=tuple(who or ()),
             kinds=tuple(kinds or ()),
             worktrees=tuple(worktrees or ()),
+            gzip=gzip,
+            max_mb=max_mb,
         )
     )
 
@@ -816,6 +909,29 @@ def hook_remove(name: str = typer.Argument(..., help="the hook to remove")) -> N
     from . import monitorhooks
 
     raise typer.Exit(monitorhooks.cli_remove(name))
+
+
+@monitor_app.command("evidence")
+def monitor_evidence(
+    ident: str = typer.Argument("", metavar="[ID]", help="one of those listed, or its start"),
+    as_json: bool = typer.Option(False, "--json", help="one JSON object per line"),
+    remove: bool = typer.Option(False, "--remove", help="remove ID, to make room (asks first)"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="don't ask"),
+) -> None:
+    """What was recorded around each step out of a container, kept past the store's budget.
+
+    Bare, it lists them; with ID it prints that one's events, as `fy monitor` does."""
+    _monitor_host_only()
+    from . import monitorevidence
+
+    if remove:
+        if not ident:
+            typer.echo("✗ --remove takes the ID of what to remove — `fy monitor evidence`")
+            raise typer.Exit(1)
+        if not yes:
+            typer.confirm(f"Remove the evidence {ident}? It can't be brought back", abort=True)
+        raise typer.Exit(monitorevidence.remove(ident))
+    raise typer.Exit(monitorevidence.show(ident, as_json))
 
 
 @monitor_app.command("check")
@@ -924,6 +1040,26 @@ def machine_recreate(
 
     main = stack.main_repo()
     raise typer.Exit(machine.recreate(main, stack.worktrees_root(main), assume_yes=yes))
+
+
+@machine_app.command("upgrade")
+def machine_upgrade(
+    release: int | None = typer.Option(
+        None,
+        "--release",
+        help="the Fedora release to go to (default and limit: the one Lima's podman template uses)",
+    ),
+    yes: bool = typer.Option(False, "--yes", "-y", help="skip the confirmation prompt"),
+) -> None:
+    """Upgrade the VM's Fedora in place, keeping every image, volume and container.
+
+    Brings an existing VM to the Fedora a new one would get (never past it: that is the check
+    that the installed Lima is made for it). Stops the containers, runs the upgrade as root at
+    one boot, restarts on the new kernel, then checks the store against a snapshot and starts
+    what ran before. A few minutes, hands-off (docs/guest-os.md)."""
+    from . import upgrade
+
+    raise typer.Exit(upgrade.run(release=release, assume_yes=yes))
 
 
 @machine_app.command("stop")
@@ -1170,18 +1306,20 @@ def _box_version_nudge(ctx: typer.Context) -> None:
 
 
 @box_app.command("build")
-def box_build() -> None:
+def box_build(verbose: bool = _verbose_option()) -> None:
     """Build the dev-box base image (from `[box].image`)."""
     from . import box
 
+    _builds_shown(verbose)
     raise typer.Exit(box.main("build"))
 
 
 @box_app.command("up")
-def box_up() -> None:
+def box_up(verbose: bool = _verbose_option()) -> None:
     """Create + start the dev box (idempotent); install agent tooling; warm deps."""
     from . import box
 
+    _builds_shown(verbose)
     raise typer.Exit(box.main("up"))
 
 
@@ -1191,6 +1329,7 @@ def box_recreate(
     yes: bool = typer.Option(
         False, "--yes", "-y", help="don't ask before stopping agents still running in the box"
     ),
+    verbose: bool = _verbose_option(),
 ) -> None:
     """Recreate the dev box: `fy box down`, then `fy box up`.
 
@@ -1199,6 +1338,7 @@ def box_recreate(
     are named first, as by `down`."""
     from . import box
 
+    _builds_shown(verbose)
     raise typer.Exit(box.main("recreate", ["--yes"] if yes else []))
 
 
@@ -1230,7 +1370,7 @@ def box_down(
         False, "--yes", "-y", help="don't ask before stopping agents still running in the box"
     ),
 ) -> None:
-    """Stop and remove the dev box (login and CLI volumes kept).
+    """Stop and remove the dev box (login and CLI volumes kept). On your computer only.
 
     Agents still running in it (`fy agent ls`) are named first, and on a terminal it asks before
     stopping them."""
@@ -1662,11 +1802,16 @@ def config_status() -> None:
             "or `fy config adopt`."
         )
         raise typer.Exit(1)
+    unread = drift.refused_note()
     if not drift.changed:
         print(f"✓ [{drift.label}] the checkout matches the adopted config ({drift.tree_digest()})")
+        if unread:
+            print(f"⚠ {unread}.")
         raise typer.Exit(0)
     print(f"⚠ [{drift.label}] foldyard.toml differs from the adopted copy — the host runs the")
     print("  adopted one. `fy config diff`, then `fy config adopt` or `fy config revert`.")
+    if unread:
+        print(f"⚠ {unread}.")
     raise typer.Exit(1)
 
 
@@ -1688,16 +1833,16 @@ def config_diff() -> None:
         # that was the state it pointed at most often (a fresh worktree, first `fy box up`).
         base = configpin.main_baseline(drift)
         print(f"  {configpin.first_adoption_headline(drift, base)}")
-        body = configpin.first_adoption_body(drift, base)
-        if body:
+        rows = configpin.first_adoption_rows(drift, base)
+        if rows:
             if base is not None:
                 print("  `-` is what the host runs for main · `+` is what adopting here would add.")
             print()
-            print(term.paint_diff(body) if term.color_enabled() else body)
+            print(term.paint_diff(rows, color=term.color_enabled()))
             print("\n  What these declarations let the host DO: `fy config widenings`.")
         raise typer.Exit(1)
-    body = drift.diff()
-    if not body:
+    rows = drift.diff_rows()
+    if not rows:
         if not drift.changed:
             print(f"✓ [{drift.label}] no difference — the host runs exactly this config.")
             raise typer.Exit(0)
@@ -1708,7 +1853,7 @@ def config_diff() -> None:
         raise typer.Exit(1)
     print(f"⚠ [{drift.label}] adopted {drift.pinned_digest()} → checkout: {drift.summary()}")
     print("  `-` is what the host RUNS today · `+` is what adopting would change it to.\n")
-    print(term.paint_diff(body) if term.color_enabled() else body)
+    print(term.paint_diff(rows, color=term.color_enabled()))
     raise typer.Exit(1)
 
 
@@ -1730,6 +1875,29 @@ def config_widenings() -> None:
     print("\n".join(report))
 
 
+@config_app.command("features")
+def config_features(
+    as_json: bool = typer.Option(False, "--json", help="machine-readable output"),
+) -> None:
+    """What foldyard can do, what this config uses, and the keys in it foldyard won't act on.
+
+    Features are listed by the release that added them, newest first, so what arrived since this
+    project was set up comes first; the releases up to `[project] recommended_foldyard_version`
+    sit under a line. Then the problems: unknown keys (a typo, with the nearest real key),
+    removed ones, renamed ones, and an old default written out. Exits 1 on an unknown or removed
+    key. Reads the adopted config on your computer, the checkout's in a box."""
+    import json
+
+    from . import features, term
+
+    report = features.collect(_active_config())
+    if as_json:
+        print(json.dumps(features.as_dict(report), indent=2))
+    else:
+        print("\n".join(features.render(report, color=term.color_enabled())))
+    raise typer.Exit(1 if report.failed else 0)
+
+
 @config_app.command("adopt")
 def config_adopt() -> None:
     """Adopt this checkout's foldyard.toml: the host starts running it (within one tick).
@@ -1743,7 +1911,7 @@ def config_adopt() -> None:
 
     try:
         drift = configpin.adopt(_active_config())
-    except configpin.NeedsNewerFoldyard as e:
+    except (configpin.NeedsNewerFoldyard, configpin.Unparseable) as e:
         print(f"✗ {e}", file=sys.stderr)
         raise SystemExit(1)
     print(f"✓ adopted [{drift.label}] ({drift.tree_digest()}) — the supervisor picks it up live.")
@@ -1798,20 +1966,36 @@ def worktree_add(
     its box comes up next, once its config is adopted.
 
     On a worktree that already exists, registers it with your computer instead (after showing its
-    real path), so its daemons run again."""
+    real path), so its daemons run again.
+
+    In a box, makes a worktree to use from that box: a checkout whose dependency dirs are volumes,
+    with no stack, ports or mode of its own. Again mounts the volumes after the box restarted; on
+    your computer, registers it and gives it the rest."""
     from . import worktree
 
     raise typer.Exit(worktree.add(name, branch, base, assume_yes=yes, box_up=box_up))
+
+
+@worktree_app.command("remount", hidden=True)
+def worktree_remount(
+    wait: bool = typer.Option(False, "--wait", help="try again until the engine answers"),
+) -> None:
+    """Mount the volumes of the worktrees this box made (its start and its bootstrap run this)."""
+    from . import boxworktree, config
+
+    raise typer.Exit(boxworktree.mount_all(wait) if config.in_box() else 1)
 
 
 @worktree_app.command("init")
 def worktree_init(
     name: str = typer.Argument(..., help="worktree dir name (under the worktrees root)"),
 ) -> None:
-    """Re-run the consumer's worktree-init script for a worktree, in the VM.
+    """Bring a worktree the files git doesn't: main's foldyard.local.toml, then the init script.
 
-    `worktree add` does this for you; use this when it skipped (no box image built yet) or after
-    changing the init script."""
+    Copies main's adopted foldyard.local.toml if the worktree has none (a worktree a box made never
+    got one), then re-runs the consumer's worktree-init script in the VM. `worktree add` does both
+    for you; use this when it skipped (no box image built yet), after changing the init script, or
+    when a worktree's box is refused for want of `keyless`."""
     from . import worktree
 
     raise typer.Exit(worktree.init_config(name))
@@ -1839,7 +2023,10 @@ def worktree_remove(
 
     Uncommitted work is looked for in a container from the box image, never on your computer (git
     there would run the filter drivers the shared .git names), so this needs the box image and the
-    VM — or --discard."""
+    VM — or --discard.
+
+    In a box it removes a worktree a box made, or a plain `git worktree add` one your computer never
+    registered: the checkout and any volumes of its own, with the same check."""
     from . import worktree
 
     raise typer.Exit(worktree.remove(name, force, assume_yes=yes, discard=discard))

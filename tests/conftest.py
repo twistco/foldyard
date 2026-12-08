@@ -3,6 +3,7 @@ mirror, hit GCP/git/network, or depend on where they're run (CI, box, Mac)."""
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -414,6 +415,21 @@ def ambient_reads_the_tree(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def reads_no_git_link(monkeypatch, request):
+    """On your computer, a checkout whose ``.git`` file says it is a linked worktree no record holds
+    is refused (``config.placement``) — and the suite runs from whatever checkout it is in. From a
+    worktree made outside fy (an agent's ``.claude/worktrees/<x>``) every CLI test would be refused
+    there and pass in CI, so the seam reads no ``.git`` link here: the checkout reads as the main
+    it is in CI. ``tests/test_worktree_records.py`` runs the real one. Not for the live modules:
+    their CLI runs in a subprocess, on the real check."""
+    if _runs_the_real_cli(request.module):
+        return
+    from foldyard import config
+
+    monkeypatch.setattr(config, "_linked_admin", lambda checkout: None)
+
+
+@pytest.fixture(autouse=True)
 def isolated_worktree_registry(tmp_path, monkeypatch, request):
     """Point the host's worktree registry at a per-test dir: no test reads or writes the real
     ``~/.foldyard/worktrees/``, and every test starts with NO worktree registered. A test that
@@ -508,6 +524,7 @@ def scrubbed_box_session_env(monkeypatch):
         "GCP_MINTER_PORT",
         "FY_PROXY",
         "WORKTREE",
+        "FY_MAIN_IDENTITY",
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "NO_PROXY",
@@ -523,7 +540,7 @@ def scrubbed_box_session_env(monkeypatch):
 # ── hermetic subprocess ─────────────────────────────────────────────────────────────────
 # The suite must not execute a real host tool. Twice now a code path escaped its mocks at a layer
 # below the one the test stubbed: an engine probe that `podman rm -f`'d the box's live dev
-# stack (2026-08, hence the dead-socket rule in CLAUDE.md), and the supervisor's "newly blocked
+# stack (2026-08, hence the dead-socket rule in docs/dev/testing.md), and the supervisor's "newly blocked
 # daemon" push that posted "egress proxy (claude keyless) not started" to a developer's
 # Notification Center (2026-09-17). Before this guard a census found 210 tests spawning a real
 # process — `limactl` 114, `podman` 111, `gcloud`/`gh` 3 each; `set_mode` round trips were
@@ -789,3 +806,174 @@ def isolated_state(tmp_path, monkeypatch, full_config_bound):
     monkeypatch.setattr(devmode, "in_box", lambda: False)
     monkeypatch.setenv("FOLDYARD_STATE_DIR", str(tmp_path))  # log_dir/state_dir → tmp
     return {"auth": auth, "mirror": mirror, "host_env": host_env, "dir": tmp_path}
+
+
+@pytest.fixture
+def fifos(monkeypatch):
+    """A FIFO where git expects a file, and a bounded call that may block on it (tests/fifo.py).
+    Released — and every call finished — before ``monkeypatch`` (a dependency, so torn down after
+    this) undoes anything."""
+    from fifo import Fifos
+
+    planted = Fifos()
+    yield planted
+    planted.release()
+
+
+# ── files the box can plant in place of a regular one ────────────────────────────────────
+
+
+class Special:
+    """What the box can put where a host reads a file, on top of :class:`fifo.Fifos`:
+    ``special(path, kind)`` makes ``path``
+
+    - ``"fifo"``: a FIFO with no writer, the read that blocks in ``open``;
+    - ``"endless"``: a FIFO the fixture keeps feeding (slowly, so a reader that regressed doesn't
+      eat the memory), the read that never ends — until teardown closes the writer and the
+      reader gets EOF, so nothing outlives the test;
+    - ``"device"``: a link to ``/dev/zero``, which nothing can release. Only for code that checks
+      for a regular file before it reads (``mountwrite.read_regular`` itself).
+
+    :meth:`promptly` runs a call that must return anyway."""
+
+    def __init__(self, fifos) -> None:
+        import threading
+
+        self._fifos = fifos
+        self._stop = threading.Event()
+        self._feeders: list[tuple[int, threading.Thread]] = []
+
+    def __call__(self, path: Path, kind: str) -> Path:
+        import threading
+        import time
+
+        path = Path(path)
+        if kind == "device":
+            path.unlink(missing_ok=True)
+            path.symlink_to("/dev/zero")
+            return path
+        if kind not in ("fifo", "endless"):
+            raise ValueError(kind)
+        self._fifos.plant(path)
+        if kind == "endless":
+            # O_RDWR: a FIFO's write end opens without waiting for a reader this way.
+            fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+
+            def feed() -> None:
+                while not self._stop.is_set():
+                    try:
+                        os.write(fd, b"x" * 4096)
+                    except BlockingIOError:
+                        pass
+                    time.sleep(0.001)
+
+            feeder = threading.Thread(target=feed, name="endless-fifo", daemon=True)
+            feeder.start()
+            self._feeders.append((fd, feeder))
+        return path
+
+    def promptly(self, fn, seconds: float = 10.0):
+        """``fn()``'s value, failing the test by name when it hasn't returned in ``seconds``."""
+        returned, value = self._fifos.returns_within(seconds, fn)
+        assert returned, f"{fn!r} didn't return within {seconds}s (blocked on a read?)"
+        return value
+
+    def release(self) -> None:
+        """Stop feeding: each endless FIFO's writer closes, so a reader still on it reads EOF."""
+        self._stop.set()
+        for fd, feeder in self._feeders:
+            feeder.join()
+            os.close(fd)
+
+
+@pytest.fixture
+def special(fifos):
+    """A :class:`Special`. Torn down before ``fifos`` (its dependency), which then releases every
+    FIFO and waits for the calls on them to finish."""
+    planted = Special(fifos)
+    yield planted
+    planted.release()
+
+
+# ── the guest, played here ──────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def guest_here(monkeypatch):
+    """The guest's compose client, played on this machine, for the golden tests of what foldyard
+    asks of it.
+
+    On your computer every compose call goes to the guest (:mod:`foldyard.guestcompose`, one ssh
+    run each), which these tests have no VM for. What they pin is what the calls ARE (the argv,
+    their order, what is made of each answer), not how a call travels, which
+    tests/test_guestcompose.py covers. So each call is handed to the stand-in a test installs, as
+    ``<engine> compose <argv>``, the command the guest runs: ``stack._run`` for a captured call,
+    ``subprocess.run`` for a build step, ``guestcompose.stream_here`` for a relayed verb and
+    ``devmode.run_stream`` for the posture reconcile. Each is looked up when called, so a test's
+    own stand-in wins. ``services`` parses each file with the guest's own runner, here, and
+    ``hash`` runs the real payload under this interpreter, as tests/test_guestcompose.py does."""
+    from foldyard import devmode, guestcompose, stack
+
+    def compose_argv(argv: list[str]) -> list[str]:
+        return [*config.engine_compose(), *argv]
+
+    def call(op, argv, env, cwd, *, timeout=None, stdout=None, stderr=None):
+        env = guestcompose.guest_env(env)
+        if op == "compose":
+            return stack._run(compose_argv(argv), env=env, cwd=cwd, timeout=timeout)
+        if op == "podman":
+            cmd = [config.engine(), *argv]
+            rc = stack.subprocess.run(cmd, env=env, cwd=cwd, stdout=stdout, stderr=stderr)
+            return subprocess.CompletedProcess(cmd, rc.returncode, "", "")
+        if op == "services":
+            answer = {f: _guest_runner()._one_file(f) for f in argv}
+            return subprocess.CompletedProcess(argv, 0, json.dumps(answer), "")
+        request = {"op": op, "argv": argv, "env": env, "cwd": cwd, "socket": ""}
+        proc = subprocess.run(
+            [sys.executable, "-I", "-"],
+            input=guestcompose.bootstrap(request),
+            capture_output=True,
+            env={"PATH": os.environ.get("PATH", ""), "HOME": str(cwd)},
+            timeout=timeout or 60,
+        )
+        return subprocess.CompletedProcess(
+            argv, proc.returncode, proc.stdout.decode(), proc.stderr.decode()
+        )
+
+    def stream(ctx, args, on_spawn=None, *, style=None):
+        argv = compose_argv([*ctx.compose[2:], *args])
+        return guestcompose.stream_here(argv, ctx.env, str(ctx.main), on_spawn, style=style)
+
+    def stream_to(ctx, args, emit, on_spawn=None, timeout=None, *, relayed=None):
+        sink = relayed or emit
+        return devmode.run_stream(
+            compose_argv([*ctx.compose[2:], *args]),
+            lambda line: sink(guestcompose.printable(line)),
+            timeout=devmode.STREAM_TIMEOUT if timeout is None else timeout,
+            env=ctx.env,
+            cwd=str(ctx.main),
+            on_spawn=on_spawn,
+            on_own=emit,
+        )
+
+    def stream_podman(argv, env, cwd, *, to=None):
+        return guestcompose.stream_here([config.engine(), *argv], env, cwd, to=to)
+
+    monkeypatch.setattr(guestcompose, "call", call)
+    monkeypatch.setattr(guestcompose, "stream", stream)
+    monkeypatch.setattr(guestcompose, "stream_to", stream_to)
+    monkeypatch.setattr(guestcompose, "stream_podman", stream_podman)
+
+
+def _guest_runner():
+    """The guest's runner (``assets/compose/runner.py``), imported here from its file."""
+    import importlib.util
+
+    from foldyard import guestcompose
+
+    path = Path(guestcompose.__file__).parent / "assets" / "compose" / "runner.py"
+    spec = importlib.util.spec_from_file_location("fy_compose_runner_here", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module

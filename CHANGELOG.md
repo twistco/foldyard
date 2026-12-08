@@ -6,6 +6,487 @@ break config or CLI shape, and say so here. What is merged but not yet released 
 [`.changes/`](./.changes/), one file per change, until the release folds it in here. How a
 release is cut: [docs/releasing.md](./docs/releasing.md).
 
+## 0.16.0 — 2026-11-27
+
+### Security
+
+- **`fy claude` run on your computer now warns you not to resume a box's session there.** A box's
+  Claude sessions are archived into your computer's Claude history, so `claude --resume`,
+  `--continue` and `/resume` there offer them. A resumed session is text the box wrote, and that
+  Claude would act on it as its own history, with your access.
+- **A mode change removes only the stack containers it meant to.** After `fy mode`, a switch in
+  `fy tui`, or an emergency level expiring, foldyard removes the project's containers whose service
+  has left your compose config, and the mode services whose level dropped. It read each container's
+  service label as a line of text. Anyone on the engine can set that label, the box included, and a
+  label holding a line break could add other container names, or `--all`, to the removal. The labels
+  are now read as structured data, and only the engine's own container ids are removed.
+- **`fy tui` no longer exits over a switch's name.** An `[[inject]]` switch named like `api.v2`, or
+  with a `[` or a space in it, is accepted config, but `fy tui` built its buttons' ids from the name
+  and exited on start. A switch named `fix` took it down when its button was pressed. The name is
+  now kept as the button's data, never in its id.
+- **The adoption diff colours and counts each line as the change it is.** `fy config diff`, the
+  launch prompt and the adopt dialog in `fy tui` styled a line by what its text said. A changed line
+  whose text starts with `--` or `++` (a key like `--x`, or a line in a multi-line string, in a
+  `foldyard.toml` the box can write) reads like a file header once its `-` or `+` is in front. It
+  was then shown dimmed as a header and left out of the count, so a real change could be summed up
+  as "only blank/comment lines changed". The text of the diff is unchanged.
+- **A `foldyard.toml` nested too deep to read is treated like any other that doesn't parse, and the
+  same everywhere.** About 500 nested `[` made Python's TOML reader fail in a way foldyard didn't
+  expect, so reading the checkout's config stopped with a traceback instead of reading the file as
+  empty, and so did adding a package or a recommended host to it and `fy init --private`. Where the
+  limit fell also depended on what was reading the file: a `foldyard.local.toml` could be adopted at
+  the launch prompt, then read as empty by what runs on your computer, dropping the narrowings it
+  holds. Every reader now gives one answer for the same file. `fy --version` on an editable install
+  no longer fails on a `pyproject.toml` nested that deep either.
+- **What `fy box exec` prints to your terminal now has its control sequences stripped.** The git
+  hooks run it during a `git commit` on your computer, where in-box tools (a linter, a formatter, a
+  package manager) print what the checkout leads them to. Escape sequences in that output could
+  write to your clipboard or rewrite lines already on your screen. This protects a hook you trust
+  that runs tools you don't: the box can also write `.git/hooks`, `lefthook.yml` and `.git/config`,
+  so a hook it wrote can still print whatever it likes. Only output going to your terminal is
+  cleaned. Piped or redirected (`fy box exec 'pg_dump' > dump.sql`), it passes byte for byte as
+  before, and the exit code still decides whether the commit goes ahead. So a hook that captures the
+  output and prints it itself (`out=$(fy box exec 'pnpm lint') || { echo "$out"; exit 1; }`) still
+  prints it raw: let `fy box exec` write to the terminal instead, as lefthook and a plain
+  `fy box exec` line in a hook do.
+- **`fy tui`, `fy worktree list` and `fy worktree remove` no longer run git inside a worktree.** A
+  worktree's branch is now read from your main checkout's `.git`, and its main checkout is the one
+  your computer recorded it under. A box can rewrite a worktree's `.git` file, even for one you made
+  with `fy worktree add`. Git run inside the worktree then read a git directory and config the box
+  built: a file there that never finishes reading froze `fy tui`, and it could make foldyard take
+  another checkout as that worktree's main.
+- **The git that finds your main checkout and checks its `core.fileMode`, the git behind `fy tui`'s
+  cards and `fy worktree list`, and `fy worktree add` and `remove` now give up when git doesn't
+  answer.** The box can write your main checkout's `.git` too, and git waits for good on a file
+  there that never finishes reading, which froze `fy tui` and every verb. Now a branch is shown
+  blank, `core.fileMode` is left as it is, and the rest say git didn't answer: a checkout is then
+  read as no repository, and `fy worktree remove` removes nothing and tears nothing down, even with
+  `--discard`.
+- **A file the box swaps for a pipe or a device no longer stops `fy host`'s background loop, and
+  foldyard reads only regular files from the checkout.** The box can write the checkout, so it could
+  put a named pipe where foldyard reads a file (a worktree's `.git` or `HEAD`, `foldyard.toml`, a
+  compose file, the Dockerfile), or one it keeps writing to, or a link to `/dev/zero`. Opening a
+  pipe waits for a writer that never comes, and the others never end. In `fy host`'s background loop
+  that stopped everything after it, so a mode with a time limit stayed on past it. foldyard now
+  reads only regular files there, up to 16 MiB (a link to `/dev/null` still reads as empty), and
+  says which file it couldn't read and why. A compose file that isn't a regular file is refused,
+  with that reason, before compose runs on your computer (a `.env` that isn't one is left to
+  compose, which skips it). When a mode change updates a running stack, compose gets at most 10
+  minutes, and running out is reported as a skipped update, never a done one. `fy host` makes that
+  update too when a time limit running out also turns off a switch that can't work without the
+  expired one.
+- **A `foldyard.toml` or `foldyard.local.toml` that can't be read is never adopted as missing.** The
+  diff, the launch prompt, the adopt dialog in `fy tui`, `fy config status`, `fy doctor` and the
+  `fy host` log say which file isn't read and why. Where adopting would drop what the adopted copy
+  holds (the narrowings in a `foldyard.local.toml`), adopting isn't offered until it's fixed.
+- **`fy init` no longer writes through a link at `.gitignore` or `foldyard.local.toml.example`.**
+  The checkout may be one a box can write, and a link it planted there to a file on your computer
+  had `fy init` add foldyard's ignore block to that file, write the template into it, or create it.
+  Both are now written by replacing the name, and a rewritten `.gitignore` keeps its permissions. A
+  link at either is left as it is, and `fy init` says so: `fy init` and `fy init --private` alike
+  (which failed on one) list what to ignore instead, since git doesn't read a `.gitignore` that's a
+  link, and doctor no longer warns about one. A `.gitignore` that isn't UTF-8 no longer stops
+  `fy init` with a traceback, and one it can't read is named as the file it couldn't write, not
+  `foldyard.toml`.
+- **`fy up` accepts a project `.env`, an `env_file:` or a `label_file:` that is `/dev/null`.** They
+  were refused as paths outside the checkout, though people link a `.env` there so compose loads
+  nothing, and there's nothing of yours to read. Anything else outside the checkout is still
+  refused, another device included, and so is a path through a process's own descriptors
+  (`/dev/stdout`, `/proc/self/fd/1`), which can read as `/dev/null` to foldyard but not to compose.
+
+### Changed
+
+- **Image builds write to a log, and your terminal shows only where it is unless the build fails.**
+  `fy up`, `fy build` and the dev box image builds of `fy box build`, `fy box up` and
+  `fy box recreate` each keep one log per kind of build in `~/.foldyard/<project>/`, replaced by the
+  next build, so a warm build no longer scrolls hundreds of lines past the ones that matter. A long
+  build says every 30 seconds that it is still going. A failed one shows the log's last 25 lines and
+  its path. If the disk fills part way, the rest is shown on your terminal and fy says so. Each line
+  in the log has a timestamp, and the box's escape sequences are removed, so `cat` on it later is
+  safe. `--verbose` (`-v`) shows the output as it comes, as before.
+- **What the stack prints, `fy logs` above all, has colour again, chosen by foldyard.** Since 0.15.0
+  the stack's output reaches your terminal with every escape sequence removed, because coloured text
+  would let the box draw a line that looks like one of foldyard's own. foldyard now adds its own
+  colour from what each line says: a colour per service prefix that stays the same from run to run,
+  and `ERROR`, `FATAL` and `CRITICAL` in red, `WARN` and `WARNING` in yellow. It does this only on a
+  terminal, and never into a file or a pipe.
+- **`fy logs` shows when each line was written,** dimmed and in your time, in front of its service:
+  the tails of several services arrive mixed together, and the time is what puts them in order. Into
+  a file or a pipe, the line keeps compose's full timestamp. `fy logs --no-timestamps` leaves it
+  out.
+- **Compose always runs in the VM now, never on your computer.** The compose files are editable from
+  the box, so the client that reads them runs where the stack does: an `env_file:`, a build context
+  or an `include:` reads the VM, which holds nothing of yours but the checkout. This was
+  `[machine] compose = "vm"`, experimental since 0.9.0, and it replaces the check that refused
+  compose files naming paths outside the checkout, which could only narrow that channel. Your
+  stack's images are built in the VM too. `fy shell` enters the container through the engine. What
+  changes for a project that didn't set `compose = "vm"`:
+  - The VM must mount the checkout. A VM `fy machine ensure` created from it does; one created from
+    another checkout refuses, naming `fy machine recreate`. A worktree's stack needs the VM's
+    worktrees root too, which a VM from before worktree support lacks (`fy machine ensure` warns of
+    it, naming the same fix). Nothing needs recreating otherwise, VM or box.
+  - `${HOME}`, `~` and `$USER` in a compose file are the VM's, not your computer's. A bind mount of
+    a path on your computer found nothing in the VM before, and still doesn't.
+  - Registry logins have no route into the VM: `FY_REGISTRY_AUTH_FILE` in `[project] compose_env`
+    reached only the client on your computer, and does nothing now (`fy doctor` says so). Pull a
+    private image into the VM once yourself (`fy docs stack`, Private images).
+  - `[machine] compose = "vm"` still works and changes nothing. `compose = "host"` and
+    `MACHINE_COMPOSE=host` are ignored, and `fy doctor`, `fy config features` and the stack verbs
+    say so: delete the line.
+  - Your own recipes that run `"$ENGINE" compose` after `eval "$(fy shellenv)"` are still a client
+    on your computer.
+- **A `[ports]` key must be a port's name: upper case with `PORT` as a word in it.** `APP_PORT`,
+  `SUPABASE_DB_PORT` and `PORT` work as before. Any other key is ignored and `fy doctor` names it,
+  so a project with one sees it reported and its value no longer set. `[ports]` keys are exported by
+  `fy shellenv`, which recipes eval before running `fy up`, git or anything else, and passed into
+  the box: `PYTHONPATH`, `BASH_ENV` or `IN_DEVBOX` there would have run what the box wrote on your
+  computer. A port's name foldyard reads itself (`FY_PROXY_PORT`, `DOCKER_*`, …) is ignored too, and
+  a port can no longer override one of foldyard's own variables.
+- **A worktree is always in its main checkout's project, so it shares main's state, ports and VM.**
+  Its project and machine names now come from main's adopted config, adopted or not: under a main
+  with no `[project].name` a worktree was named after its own directory, and one whose branch
+  declared another `[project].name` became a project of its own, with its own `~/.foldyard/` folder
+  and VM. What a worktree's own `foldyard.toml` says for those keys isn't read, and the review at
+  its adoption and `fy doctor`'s `adopted config` row say so; a branch that renames the project
+  takes effect once main adopts the rename. A box is given the names when it's made, so it names its
+  stacks as your computer does: `fy box up` asks once for `fy box recreate` on a box made before. A
+  worktree that was a project of its own leaves that VM and folder behind: `fy ls` lists them as
+  left over, for you to delete.
+- **Worktrees made with plain `git worktree add` aren't fy worktrees, and nor are Claude Code's
+  under `.claude/worktrees/`.** You can go on using one with git, but on your computer every `fy`
+  project verb run in it now refuses and names your main checkout, and `fy worktree add` won't make
+  a worktree on a branch one has checked out. `fy box exec` still runs from one inside your main
+  checkout, in main's box, so a commit there keeps running the git hooks that check it in the box.
+  Move one into the worktrees root (`git worktree move`) and `fy worktree add <name>` registers it.
+  A checkout made from a bare repository (a `.bare/` directory and `git worktree add main`) is
+  refused the same way, saying so: use a normal clone as your main checkout.
+- **Your computer decides which project a directory belongs to from its own records, never from git
+  or a `foldyard.toml` there**: the mains you adopted, their registered worktrees and their
+  worktrees roots. The box can write `.git` and `foldyard.toml`, and with them it could steer which
+  project a verb on your computer acted on, and where its state went. Now what it writes can only
+  make `fy` refuse, saying why: a registered worktree whose `.git` was deleted or made a repository
+  of its own (`git worktree repair` mends it), a repository or `foldyard.toml` inside a checkout,
+  the worktrees root itself, a directory two projects' roots share, and a path reached through a
+  link that leads somewhere else.
+- **A project, or its worktrees root, can no longer lie inside another one's checkout or worktrees
+  root.** The outer project's box could write the inner one's files, and the inner one's box what
+  the outer one reads, so neither wall held. `fy init` and `fy config adopt` refuse there, and
+  around an adopted project; one adopted inside another's checkout before is skipped, named by
+  `fy doctor` and refused where it is. A worktrees root on or around another project's checkout or
+  root claims nothing and isn't mounted: that project's stack and box verbs and
+  `fy machine recreate` refuse until it's changed, and `fy doctor` says what to change (a VM made
+  before keeps its mount until `fy machine recreate`; `fy machine stop` stops what it runs). Two
+  projects can no longer share one worktrees root: give each its own (`~/worktrees/<project>` is
+  fine). To keep a nested project, move it out of the other one's checkout. A project in a
+  subdirectory of a repository that isn't a fy project (`mono/svc`) works as before.
+
+### Fixed
+
+- **Ctrl-C on `fy logs` ends it without the compose client's traceback.** The interrupt now reaches
+  foldyard alone, which stops relaying and then stops the compose client and what it started. The
+  same happens when the terminal closes or foldyard is stopped with `kill` (SIGHUP, SIGTERM,
+  SIGQUIT).
+- **`fy logs` starts straight away and shows each line as it arrives.** With the compose client in
+  the VM (the experimental `[machine] compose = "vm"`, the only way since this release) it used to
+  wait six seconds before starting, then delivered lines in batches.
+- **Leaving a level removes the services only it wanted, and `fy up` does too.** Switching gcp off
+  (or letting `gcp=user` run out) left the metadata emulator running while the stack was up, because
+  re-rendering kept every running profile as if you'd started it. A running service whose profiles
+  are all ones a level adds (`metadata`, or `cloudsql` from storage=staging) now goes once no level
+  enables them, in the same run, after the services that pointed at it have been recreated without
+  that setting, and never when that run fails. Your own profiles, such as `data` workers, are
+  untouched. A Cloud SQL proxy you start by hand in the `cloudsql` profile goes at the next mode
+  change or `fy up` that doesn't enable it.
+- **When an emergency level runs out under a running stack, you're told how to bring the stack in
+  line.** The supervisor stopped the level's token service and switched it off, but a running stack
+  kept what the level set up, and nothing said so. You now get a notification naming the level that
+  ran out (and any switch lowered with it) and saying that `fy up` brings a running stack in line,
+  and `fy doctor` says so on your computer and in the box for as long as the stack still differs
+  from the mode. The supervisor still doesn't run compose itself: that could hold up its other work
+  long enough to get it restarted.
+- **A mode change made just after a level ran out reconciles the stack for that level too.**
+  `fy mode` and `fy tui` compared the new mode with one where the level had already run out, so a
+  change made before the supervisor noticed the expiry didn't count the expired level as part of the
+  change. A switch that can't work without the expired level is lowered with it, and `fy mode` says
+  so, unless the same command turns the level back on.
+- **Compose profiles from two plugins both apply.** When two switches' levels each enabled a compose
+  profile, only the last plugin's took effect, so the other level's services weren't started and the
+  stack could be re-rendered without them.
+- **`fy state` in a worktree checks that worktree's stack.** It compared main's containers with the
+  worktree's mode, so it could call a worktree's stack in line, or down, while main's was the one it
+  looked at.
+
+## 0.15.0 — 2026-11-26
+
+A security release: upgrade, then `fy host restart`. Text a box can choose (worktree, branch and
+transcript names, the strings of a `foldyard.toml` it wrote, the adoption diff, container and build
+output, the proxy's request log) reached your terminal, and `fy tui`, as it was: control sequences
+in it could write your clipboard or fake a line of output, and in the TUI a box-made worktree name
+could become a click that wrote a file on your computer. All of it is now shown as text.
+
+### Security
+
+- **The version window in `foldyard.toml` is printed as text.** `min_foldyard_version`,
+  `recommended_foldyard_version` and the `foldyard_version_reasons` ledger reach your terminal
+  through the version gate. Any terminal control characters in them are now shown as visible escapes
+  instead of being sent to the terminal. The file can be written from the box, so a value could
+  otherwise write to your clipboard or erase the gate's own message. A version keeps ordering as it
+  did, so a floor still holds.
+- **What `foldyard.toml` says at a consent prompt or in a report is printed as text.** A
+  `[proxy] recommend` entry's `why`, an `[[inject]]` row's `label`, a `[[secret]]` row's `label` and
+  `how`, a `[[require]]` row's `reason` and `message`, and a `[machine] firewall_allow` entry's
+  `why` now show any terminal control characters in them as visible escapes, as does everything
+  `fy config widenings` prints. The file can be written from the box, so these could otherwise write
+  to your clipboard, or erase the host you are being asked to allow or the line of the report that
+  names a widening. A recommended host carrying such characters is no longer offered:
+  `fy config widenings` lists it as ignored. An `[[inject]]` or `[[require]]` row whose names (a
+  switch, a host, a header, a level) hold such characters is refused, like any other malformed row,
+  with the value shown as text.
+- **Names a box chooses no longer reach your terminal as they are.** A box can name directories in
+  your worktrees and in its transcripts, set a container's service label and write a branch name.
+  `fy worktree list`, `fy doctor`, `fy mode workspaces`, `fy state`, `fy transcripts`,
+  `fy worktree remove`, `fy up` and the supervisor's log printed those names unchanged, so control
+  sequences in them reached your terminal: they could write your clipboard, or fake a line of the
+  output. They are now shown as escapes. `fy host logs` also removes control sequences from every
+  line, including lines older versions wrote and the output of the daemons it runs.
+- **`fy worktree list`, and `fy worktree add` or `remove` on a worktree your computer hasn't
+  registered, no longer run git in it.** A box makes those directories and writes the `.git` file
+  that points git at its repository data, so git there read files the box chose. The branch is now
+  read from the main checkout's own record of that worktree.
+- **A folder the box makes beside your worktrees is now filed under your project, not under its own
+  name.** `fy tui` lists such a folder without reading it, but selecting it named a project after
+  the folder: a name like `bad name` took the TUI down, and any other name pointed the card at
+  `~/.foldyard/<that name>/`, another project's state if the box picked one, and claimed a daemon
+  port range for it on your computer. Its card now reads your project's state, under its own
+  worktree entry, and still runs nothing.
+- **The `foldyard.toml` diff you review before adopting no longer passes the file's text to your
+  terminal as it is.** The box can write that file, and control sequences in it reached your
+  terminal at the very prompt that decides the adoption, on `fy up`, `fy box up` and `fy host`, in
+  `fy config diff` and in `fy tui`: they could erase or fake a line of the diff, or reorder one with
+  a bidi override, which valid TOML allows. They are now shown as escapes (`\x1b`, `\x9b`), so you
+  can see that something odd is there.
+- **A `foldyard.toml` or `foldyard.local.toml` that doesn't parse is no longer adopted, or reviewed
+  as a comment edit.** TOML refuses a control character even in a comment, and foldyard reads a file
+  that doesn't parse as empty. So one byte in a `# note` could drop your whole
+  `foldyard.local.toml`, the narrowing in it too, while the review said "only blank/comment lines
+  changed". The review now says the file doesn't parse, and adopting it is refused until it does. If
+  a copy adopted before this release doesn't parse, a fix that makes it parse is shown as the change
+  it is, not as a comment edit. The worktree name in these messages is shown as escapes too.
+- **`fy tui` shows what the box chose as text, never as markup or terminal control.** A directory
+  the box makes under the worktrees root gets a card of its own, and a name like
+  `[@click=app.screenshot(…)]` turned that card's title into a click that wrote a file on your
+  computer, at a path the box picked; a name the TUI couldn't parse, like `x[/`, stopped it from
+  starting at all. Worktree names, branches, paths and the output of the verbs the TUI runs are now
+  shown as plain text wherever it shows them, and so are a `[proxy] recommend` reason and an
+  `[[inject]]` or `[[secret]]` label from your `foldyard.toml`.
+- **Control characters the box sends no longer reach your terminal through the TUI.** An escape
+  sequence in a request path, a User-Agent or an error body in the Network Log, in the supervisor's
+  log, or in the Doctor tab could write your clipboard (OSC 52) or redraw the screen while the TUI
+  was open. They are now shown as escapes, like `\x1b`.
+- **What your stack, your builds and your box print no longer reaches your terminal as it is.** The
+  compose files, Dockerfiles, images and scripts behind `fy up`, `fy ps`, `fy logs`, `fy down`,
+  `fy mode`, `fy box up`, `fy reclaim` and `fy worktree add`/`remove` are the box's to write, and
+  control sequences in their output could write to your clipboard, erase lines or fake a ✓. Their
+  output now has those sequences stripped, as it already had with `[machine] compose = "vm"`, so it
+  is no longer in colour. `fy shell`, `fy box shell` and `fy box exec` still hand over your
+  terminal. Compose now runs with `PYTHONUNBUFFERED=1` in its environment, so `fy logs` keeps up as
+  lines arrive; a compose file that names it sees that value.
+
+### Changed
+
+- **`fy box down` is refused in a box.** Run by an agent, it removed the box the agent was running
+  in, and without a terminal it didn't ask. With `WORKTREE=<name>` it removed another worktree's
+  box, and any session in it. Run it on your computer, as `fy box recreate` already had to be.
+
+### Added
+
+- **A monitor hook's file can be compressed and rotated.**
+  `fy monitor hook add NAME --to-box --gzip --max-mb 512` compresses each signed line (some 15–20
+  times smaller) and moves a full file aside, each piece still verifiable with `fy monitor check`.
+  The file had no limit: one reached 25 GB. And `fy monitor check` reads a line at a time, where it
+  took some 50 GB of memory for that file.
+- **The guest monitor can record containers' file changes.** `[machine] monitor = "observe-files"`
+  (experimental) records what `"observe"` does, plus writes, renames, deletions, `chmod`, truncation
+  and hard links by containers under `/etc/`, `/usr/local/`, `/opt/` and `/root/`: the path and the
+  process, never the content. A container's `chroot` is recorded too, since paths after one aren't
+  what they say. Changes other than writes are recorded as attempts, refused or not.
+- **`fy config features` shows what foldyard can do and what your config uses.** It lists features
+  by the release that added them, newest first, so a project set up under an older foldyard can see
+  what arrived since. The releases at or below `[project] recommended_foldyard_version` sit under a
+  line. Then it lists the keys foldyard won't act on as written: an unknown key, with the nearest
+  real one (a typo used to be silent), a removed or renamed key, and an old default written out. It
+  exits 1 on an unknown or removed key. `fy ls --features` shows every project side by side.
+
+### Fixed
+
+- **The TUI's mode buttons work for a switch with a hyphen in its name.** Pressing a level button
+  for a switch such as `sanity-editor` was refused as "sanity mode 'editor-off'": the button's id
+  was split at its first hyphen to find the switch and level. Each button now carries both itself.
+  `fy mode sanity-editor=off` was never affected.
+
+## 0.14.0 — 2026-11-24
+
+### Security
+
+- **`fy monitor` no longer passes the box's text to your terminal as it is.** A program's name and
+  arguments, and what the engine reports as a container's name, are chosen in the box: control
+  sequences in them reached the terminal of whoever looked, and could redraw the listing or fake a
+  line of it. They are now shown as escapes, in the crossing's log line and notification too.
+
+### Changed
+
+- **In a box, `fy worktree remove` takes any worktree your computer never registered, and says why
+  when it won't.** It took only the ones a box had made, so a plain `git worktree add` one from
+  before that was refused with "run on your computer". Your computer now publishes the names of its
+  registered worktrees in the to-box: those are refused, with the command to run there, and any
+  other in the worktrees root is removed, with the same check for uncommitted work.
+  `fy worktree list` in a box shows which is which. The supervisor publishes the list:
+  `fy host restart` after upgrading, then `fy box recreate` so the box has the new foldyard.
+
+### Added
+
+- **The guest monitor keeps what it recorded around a step out of a container, past the store's
+  budget.** Once such a crossing's records left the store, only its time and container were left:
+  which program it was, what led up to it and what it did next were gone. Now the minute either side
+  is copied aside (up to 256 MB, `evidence_mb` in the host-only `monitor-store.toml`, `0` for none).
+  Each VM boot's first crossings are the ones kept; when it is full a new one waits and you are
+  told, and the oldest goes only when the new one's records would otherwise be lost.
+  `fy monitor evidence` lists them, prints one and removes one. While they can't be copied, the
+  store is held past its budget: by a tenth, or up to twice the budget where that leaves 50 GB free
+  on the disk.
+
+### Fixed
+
+- **The egress proxy re-issues a request whose token was refused, as it always meant to.** On a 401
+  from a host it injects into, it mints a fresh token and sends the request again, through
+  `requests`, which no release installed: every re-issue failed with `ModuleNotFoundError`, the box
+  got the 401, and the request was missing from the network log. `requests` is now a dependency (on
+  your computer only, the box's install leaves it out), and a re-issue that can't run still hands
+  the 401 back and logs it.
+- **Reinstalling foldyard no longer restarts a running egress proxy.** `uv tool install --force`
+  removes the environment the proxy's `mitmdump` is in and makes it again. A supervisor that looked
+  in between took that for a changed command and stopped the proxy: every connection through it was
+  cut, boxes had no egress for a couple of seconds, and a notification said it hadn't started. The
+  running proxy is now kept. `fy host restart` is still what moves it to the new code.
+- **One record the guest monitor can't make sense of no longer stops it.** A step out of a container
+  that failed to be judged left every later one unjudged, and a record of a shape nobody writes
+  stopped the pull at it for good. Each is now judged by itself, and such a record is stored and
+  read as one that says nothing about its namespaces. Nothing is judged past records that aren't
+  indexed yet: without what they say, a step out could be judged not to be one for good. If records
+  still can't be indexed, `fy monitor` and `fy doctor` say so.
+- **Keeping the evidence of crossings costs nothing when there is nothing to keep**: every piece was
+  read several times on each pull.
+- **A running box works with a worktree registered since it was made.** With a `[ports]` pool,
+  `WORKTREE=<name> fy box exec`, `fy ps` and `fy shellenv` for one were refused in every older box
+  ("this box doesn't know its ports"), and the advice, `fy box recreate`, ends the sessions in it.
+  The box now reads its ports from the list your computer publishes in the to-box.
+- **Registering an existing worktree says what it does to the boxes using it, and offers its box.**
+  Its dependency dirs go read-only in every other box, so a session working in it there could no
+  longer install or test, with no box of its own to go on in. `fy worktree add <name>` now says so
+  before it asks, and offers to start that box.
+
+## 0.13.1 — 2026-11-24
+
+### Fixed
+
+- **The guest monitor no longer loses a step out of a container when the store removes its records
+  early.** If the disk budget removed the segment holding a process stepping into podman's namespace
+  before the relay's next snapshot, and podman had run a command since, the catalogue had dropped
+  what showed the namespace was podman's: the step was judged not to be one, so hooks kept filtering
+  the rest of that boot by `who`. It takes a stalled relay or a very small budget to reach.
+- **The guest monitor never names the wrong container for a crossing it judged late, and says when
+  it can't judge one.** If judging kept failing until the store had removed the records around a
+  step out of a container, the step was named after whichever container held the reused namespace
+  number later, or after none. And while judging failed nothing was said on your computer (hooks
+  were told): now the log, the notification, `fy monitor` and `fy doctor` say a process may have
+  crossed, after a minute.
+- **With a `[ports]` pool, commands work in a worktree a box made.** `fy shellenv`, and so every
+  recipe that starts with it, was refused there ("this box doesn't know its ports"), and the advice,
+  `fy box recreate`, couldn't help: only a registered worktree has a pool port. One a box made has
+  no stack, so its ports now come from its offset, and `fy up` there is still refused. For any other
+  worktree the box doesn't know, the refusal now also says to register it on your computer if it
+  isn't.
+
+## 0.13.0 — 2026-11-24
+
+### Changed
+
+- **In a box, git points a plain `git worktree add` at `fy worktree add`.** Outside the checkout
+  (the worktrees root, `/tmp`) it is refused with the command to use, and so is
+  `git worktree prune`, which drops the record of every worktree the box can't see. Inside the
+  checkout, where agents' own worktree tools put theirs, it is made with a warning not to install
+  there. Only the box's own project; `FY_GIT_SHIM_OFF=1` gets past it. A script that makes a
+  worktree elsewhere in a box needs that, or `fy worktree add`.
+
+### Added
+
+- **`fy machine upgrade` moves a project's VM to a newer Fedora in place.** A VM keeps the Fedora it
+  was created with, and `fy machine recreate` would throw away its images, volumes and agent logins.
+  This upgrades the disk instead: it stops the containers, runs the upgrade as root at one boot (a
+  boot script foldyard records and drops again, as with its other root setup), restarts on the new
+  kernel, checks every volume, image and container against a snapshot taken first, and starts what
+  ran before. It never goes past the Fedora your Lima's own podman template uses, which is the check
+  that Lima is made for it; that is also the default, so with Lima 2.3.0 an existing VM goes to
+  Fedora 45. A real project's VM went from Fedora 44 to 45 in about two and a half minutes.
+- **`fy init --private`, for a project that doesn't use foldyard.** One command now does what
+  `fy docs private-config` used to list as manual steps:
+
+  - It writes `[project] private = true`.
+  - It hides foldyard's files with the clone's own `.git/info/exclude`, and leaves `.gitignore`
+    alone.
+  - It refuses a clone where git already tracks a foldyard file.
+  - On a clone set up the usual way, it converts the setup and keeps your `foldyard.toml`.
+
+  In such a setup:
+
+  - `fy worktree add` and `fy worktree init` write main's adopted config and the foldyard skill into
+    the worktree from your computer, so the `.fy/worktree-init.sh` script is no longer needed.
+  - Each agent's system prompt gets foldyard's own note saying the files are private.
+  - `fy doctor` fails if git tracks one of them.
+- **`fy worktree add <name>` works in a box: an agent makes its own worktree, with nobody asked.**
+  It used to be refused there, so agents fell back on plain `git worktree add`, where every install
+  lands on your computer's disk, about 3× slower than a volume, and (on macOS) holds a file open for
+  each file. In a box it makes the checkout in the worktrees root, with volumes over its dependency
+  dirs (`[box].shadow_volumes`), to use from that box; `fy worktree remove` there removes it. It has
+  no stack, ports or mode: the same command on your computer (`--box` for a box of its own)
+  registers it in place and keeps the dependencies already installed. `fy docs git` has the details,
+  and replaces the earlier advice to use `.claude/worktrees/`. The volumes' mounts don't survive a
+  restart of the box; it puts them back as it starts (a box made before 0.13.0 needs
+  `fy box recreate`).
+
+### Fixed
+
+- **The guest monitor runs on Fedora 45.** Lima 2.3.0's podman template is Fedora 45, whose 7.2
+  kernel Tetragon v1.7.1 couldn't read (`parsing .BTF header: header contains non-zero trailer`), so
+  it exited at every start and the monitor never observed. foldyard now installs Tetragon v1.8.0,
+  and reads its policy table's new layout (a `DOMAIN` column), so `fy up` no longer waits ten
+  minutes for a policy that had loaded.
+- **With `[machine] attribution = "record"`, builds reach the proxy again on podman 6.** Podman 6
+  gives each build step a network of its own, served by a pasta helper, and the forwarder refused
+  every pasta helper's connections, so a build step's downloads failed. A helper whose namespace
+  holds only build steps is now recorded as the build's; any other is still refused.
+- **A VM start no longer fails over Lima's half-read event.** `limactl start` reads its host agent's
+  event log and, on Lima 2.3.0, can catch an event half-written and exit with
+  `failed to unmarshal … as events.Event: unexpected end of JSON input` while the VM comes up fine.
+  When the start fails but the host agent runs on, foldyard now reads that log itself, whole events
+  only, and goes by the host agent's own verdict: running, or exiting or degraded.
+- **The VM lets go of shared files nothing is using, so your computer no longer runs out of open
+  files.** macOS keeps a file open for every file a VM remembers on a shared folder, and a VM with
+  memory to spare never forgot one: four projects' VMs once held 474,000 of the 491,520 a Mac
+  allows, mostly worktrees' `node_modules` and `.venv`, and everything else on it failed with "Too
+  many open files in system". foldyard now turns on the kernel's own expiry (`fuse.inval_wq`, 60 s):
+  in testing, 50,000 held files fell to 77 within 75 s. Files in use are kept.
+  `[machine] release_files` sets the period, `0` turns it off. It is set at boot, so each VM needs
+  one `fy machine stop && fy up` after the upgrade, and `fy up` says so.
+- **`fy init` and `fy skill install` never write through a link.** A box can plant links in the
+  checkout, and both commands followed them on your computer:
+  - A `foldyard.toml` that was a link pointing at nothing didn't count as existing, so `fy init`
+    wrote the new config wherever the link pointed. The link is now replaced instead, and counts as
+    existing, so `--force` is needed as for a file.
+  - A `.claude` or `.claude/skills` that was a link made the skill install create files wherever it
+    pointed, and with `--force` delete a `skills/<name>` directory there. The install now refuses
+    such a path, and `--force` overwrites the skill's files instead of deleting the directory first.
+
 ## 0.12.1 — 2026-11-19
 
 ### Fixed

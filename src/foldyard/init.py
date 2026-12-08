@@ -22,11 +22,13 @@ auto-init'd on the first ``foldyard box up`` (``machine.ensure``), so the flow i
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import compat
+from . import compat, mountwrite
 
 # config defaults mirrored here so `init` writes the SAME numbers foldyard would otherwise
 # fall back to (config.machine_resources defaults: cpus=4, memory=8192 MiB, disk=60 GiB).
@@ -56,7 +58,7 @@ GITIGNORE_ENTRIES = (
     # merge, so committing one silently re-points everyone else's posture. Recursive so a worktree's
     # copy is ignored too; the committed `.example` beside it is what the team shares.
     "**/foldyard.local.toml",
-    # Not written by foldyard: where an agent's quick worktree goes in a box (Claude Code's own
+    # Not written by foldyard: where an agent's own worktree tool makes one in a box (Claude Code's
     # default), inside the checkout so its path is the same on both sides (docs/git.md).
     ".claude/worktrees/",
 )
@@ -98,6 +100,8 @@ class InitOptions:
     version: str = field(default_factory=_running_version)
     #: The :data:`BLOCKS` written ACTIVE instead of commented (``fy init --with``).
     blocks: frozenset[str] = frozenset()
+    #: ``[project] private = true``: the project doesn't use foldyard (``fy init --private``).
+    private: bool = False
 
 
 #: Stand-in for an unorderable running version in the file's EXAMPLE lines (the commented
@@ -178,7 +182,7 @@ _AGENT_PROMPT = [
     "# user's computer. So the blast radius is this repo plus this project's containers — never",
     "# that computer. Prove it any time with `fy verify` (expect ALL PASS).",
     "#",
-    "# `fy` works in here for the read and box verbs: `fy verify`, `fy box shell|ps|down`, and",
+    "# `fy` works in here for the read and box verbs: `fy verify`, `fy box shell|ps`, and",
     "# `fy mode` to SEE the credential mode — the mode is SET on the user's computer, not in",
     "# here, and so are egress grants. A second checkout beside this one is `fy worktree add <name>`,",
     "# then `WORKTREE=<name> fy <verb>`.",
@@ -358,6 +362,15 @@ def render(opts: InitOptions) -> str:
         "# file), which can also switch a block below OFF for one person with `disabled = true`.",
         "",
         "[project]",
+        *(
+            [
+                "# Private to this clone: the project itself doesn't use foldyard, so git never",
+                "# sees foldyard's files here (`fy docs private-config`).",
+                "private = true",
+            ]
+            if opts.private
+            else []
+        ),
         # json.dumps escapes quotes/backslashes/control chars — JSON string syntax is valid
         # TOML basic-string syntax, so any name round-trips instead of breaking the parse.
         f"name = {json.dumps(opts.name)}",
@@ -712,11 +725,13 @@ def render_local(opts: InitOptions) -> str:
 def _write_local_example(target: Path, opts: InitOptions, *, force: bool) -> str:
     """Write ``foldyard.local.toml.example`` beside the config. Returns a status word ("written" |
     "kept") for the caller to report. Never clobbers without ``--force``: this template is meant to
-    grow into a project's own menu of overrides, and a re-run of `init` must not throw that away."""
+    grow into a project's own menu of overrides, and a re-run of `init` must not throw that away.
+    A link counts as there, and ``--force`` replaces it: the checkout may be box-writable, and
+    writing through one would put the template in whatever file of yours it names ("linked")."""
     path = target / LOCAL_EXAMPLE
-    if path.exists() and not force:
-        return "kept"
-    path.write_text(render_local(opts))
+    if os.path.lexists(path) and not force:
+        return "linked" if path.is_symlink() else "kept"
+    mountwrite.write(target, LOCAL_EXAMPLE, render_local(opts).encode())
     return "written"
 
 
@@ -725,7 +740,7 @@ def _gitignore_block() -> str:
     return "\n".join(
         [
             GITIGNORE_BEGIN,
-            "# Box/host-generated files foldyard writes beside foldyard.toml, and agents' quick",
+            "# Box/host-generated files foldyard writes beside foldyard.toml, and agents' own",
             "# worktrees; never commit.",
             *GITIGNORE_ENTRIES,
             GITIGNORE_END,
@@ -736,26 +751,39 @@ def _gitignore_block() -> str:
 def _update_gitignore(target: Path) -> str:
     """Ensure ``target/.gitignore`` carries the managed foldyard block. Idempotent: a re-run
     replaces the block in place rather than appending a duplicate. Returns a status word
-    ("created" | "added" | "updated" | "unchanged") for the caller to report."""
+    ("created" | "added" | "updated" | "unchanged" | "linked") for the caller to report.
+
+    The checkout may be box-writable, so nothing here follows a link: every write replaces the
+    name (:func:`mountwrite.write`). A ``.gitignore`` that is a link is left alone ("linked"),
+    neither written through (it may name a file of yours) nor replaced (it may be a colleague's
+    own): git doesn't read a ``.gitignore`` that's a link, so the block would do nothing there."""
     path = target / ".gitignore"
     block = _gitignore_block()
-    if not path.exists():
-        path.write_text(block + "\n")
+    if path.is_symlink():
+        return "linked"
+    if not os.path.lexists(path):
+        mountwrite.write(target, ".gitignore", (block + "\n").encode())
         return "created"
-    existing = path.read_text()
+    # A FIFO or a device there is refused (OSError), not read; so is a link swapped in meanwhile.
+    # Git reads it as bytes, so one that isn't UTF-8 works: every byte is kept (surrogateescape).
+    raw = mountwrite.read_regular(path, limit=mountwrite.TEXT_LIMIT, follow=False)
+    existing = raw.decode(errors="surrogateescape")
+    st = os.lstat(path)  # the rewrite keeps the file's permissions (a link swapped in: the default)
+    mode = stat.S_IMODE(st.st_mode) & 0o777 if stat.S_ISREG(st.st_mode) else None
     fenced = re.compile(re.escape(GITIGNORE_BEGIN) + r".*?" + re.escape(GITIGNORE_END), re.DOTALL)
     if fenced.search(existing):
         # A function replacement (not the string form) so re never touches `\`/`\g` in block.
         updated = fenced.sub(lambda _: block, existing)
         if updated == existing:
             return "unchanged"
-        path.write_text(updated)
+        mountwrite.write(target, ".gitignore", updated.encode(errors="surrogateescape"), mode=mode)
         return "updated"
     # Append after whatever's there, separated by exactly one blank line.
     prefix = existing if existing.endswith("\n") else existing + "\n"
     if not prefix.endswith("\n\n"):
         prefix += "\n"
-    path.write_text(prefix + block + "\n")
+    data = (prefix + block + "\n").encode(errors="surrogateescape")
+    mountwrite.write(target, ".gitignore", data, mode=mode)
     return "added"
 
 
@@ -775,7 +803,7 @@ def _install_agent_skill(target: Path, *, force: bool) -> None:
 
     with config.using(config.resolve(worktree="", repo=target)):
         dest = target / ".claude" / "skills" / "foldyard"
-        if dest.exists() and not force:
+        if os.path.lexists(dest) and not force:
             return  # already there — a re-run must not clobber a consumer's edits
         skills.install("foldyard", force=True)
 
@@ -789,8 +817,10 @@ def init(
     disk: int = DEFAULT_DISK_GIB,
     force: bool = False,
     blocks: list[str] | None = None,
+    private: bool = False,
 ) -> int:
-    """Write ``<path>/foldyard.toml``. Returns a process exit code."""
+    """Write ``<path>/foldyard.toml``. Returns a process exit code. ``private``: for a project
+    that doesn't use foldyard, nothing git would see (:func:`_init_private`)."""
     target = Path(path).expanduser().resolve()
     dest = target / "foldyard.toml"
     try:
@@ -798,19 +828,33 @@ def init(
     except ValueError as e:
         print(f"✗ {e}")
         return 1
-    if dest.exists() and not force:
+    if private and (refusal := _private_refusal(target)):
+        print(refusal)
+        return 1
+    if os.path.lexists(dest) and not force:  # a link counts, even one that leads nowhere
+        if private:
+            return _init_private(target, convert=True)
         print(f"✗ {dest} already exists — pass --force to overwrite.")
         return 1
     opts = InitOptions(
-        name=name or target.name, cpus=cpus, memory_mib=memory, disk_gib=disk, blocks=active
+        name=name or target.name,
+        cpus=cpus,
+        memory_mib=memory,
+        disk_gib=disk,
+        blocks=active,
+        private=private,
     )
+    writing = dest  # the file an error is about: a .gitignore the box made a FIFO is refused
     try:
         target.mkdir(parents=True, exist_ok=True)
-        dest.write_text(render(opts))
-        local_status = _write_local_example(target, opts, force=force)
-        gitignore_status = _update_gitignore(target)
+        # Replaces a link rather than writing through it: the checkout may be box-writable.
+        mountwrite.write(target, "foldyard.toml", render(opts).encode())
+        writing = target / LOCAL_EXAMPLE
+        local_status = "private" if private else _write_local_example(target, opts, force=force)
+        writing = target / ".gitignore"
+        gitignore_status = "unchanged" if private else _update_gitignore(target)
     except OSError as e:
-        print(f"✗ could not write {dest}: {e}")
+        print(f"✗ could not write {writing}: {e}")
         return 1
     floor = f" (floor: foldyard >= {opts.version})" if compat._parse(opts.version) else ""
     print(f"✓ wrote {dest}{floor}")
@@ -820,11 +864,89 @@ def init(
         print("  them, so there's nothing to uncomment and no box to recreate for them.")
     if local_status == "written":
         print(f"✓ wrote {target / LOCAL_EXAMPLE} (per-developer overrides — commit this template)")
-    if gitignore_status != "unchanged":
+    elif local_status == "linked":
+        print(f"⚠ kept {target / LOCAL_EXAMPLE} as it is: it's a link, and fy init never")
+        print("  writes through one (`--force` replaces it with the template)")
+    if gitignore_status == "linked":
+        print(f"⚠ left {target / '.gitignore'} as it is: it's a link, and git doesn't read a")
+        print("  .gitignore that's a link. Ignore these in a .gitignore that's a plain file, or in")
+        print(f"  .git/info/exclude:\n    {' '.join(GITIGNORE_ENTRIES)}")
+    elif gitignore_status != "unchanged":
         verb = "created" if gitignore_status == "created" else "updated"
         print(f"✓ {verb} {target / '.gitignore'} (box-generated dirs + foldyard.local.toml)")
     _install_agent_skill(target, force=force)
+    if private:
+        return _init_private(target, convert=False)
     print("  A locked-down, stack-less Lima box. Next: `fy prereq` (what this computer still")
     print("  needs; `--fetch` bakes the base VM), then `fy box up` and `fy box shell`. The file")
     print("  itself guides what to uncomment next.")
+    return 0
+
+
+def _private_refusal(target: Path) -> str | None:
+    """Why ``target`` can't be set up private, or ``None``: it must be a clone's main checkout
+    (the exclude list is the clone's), and git must track none of foldyard's files there."""
+    from . import privatecfg
+
+    if not privatecfg.is_main_checkout(target):
+        return (
+            f"✗ --private needs a git clone's main checkout: {target} has no .git directory.\n"
+            "  (In a worktree, run it in the main checkout: worktrees get their copy from there.)"
+        )
+    found = privatecfg.tracked(target)
+    if found is None:
+        return (
+            f"✗ couldn't ask git which files it tracks in {target} (`git ls-files` failed), so\n"
+            "  whether this setup can be private is unknown. Check `git status` there first."
+        )
+    if found:
+        return (
+            f"✗ git tracks {', '.join(found)} here, so this setup can't be private. If it's yours,\n"
+            "  take it out of your branch's history before anything is pushed (`fy docs\n"
+            "  private-config`); if the project ships it, it uses foldyard: plain `fy init`."
+        )
+    return None
+
+
+def _init_private(target: Path, *, convert: bool) -> int:
+    """The private half of `fy init --private` (ADR-0037): foldyard's ignore block in the clone's
+    own ``.git/info/exclude`` (and out of ``.gitignore``, for a setup made the usual way), no team
+    template, and ``private = true`` in a config kept as it is when ``convert``. Everything written
+    from here goes through :mod:`mountwrite`: a clone used with foldyard is box-writable."""
+    from . import mountwrite, privatecfg
+
+    try:
+        marked = ""
+        if convert:
+            # Never through a link: one the box planted would have your computer copy the file it
+            # names into the checkout.
+            text = privatecfg.read_nofollow(target, Path("foldyard.toml")) or ""
+            marked = privatecfg.mark_private(text)
+            if marked != text:
+                mountwrite.write(target, "foldyard.toml", marked.encode())
+                print(f"✓ marked {target / 'foldyard.toml'} private ([project] private = true)")
+        gitignore = privatecfg.drop_gitignore_block(target)
+        example = target / LOCAL_EXAMPLE
+        if example.is_file() and privatecfg.tracked_paths(target, LOCAL_EXAMPLE) == []:
+            mountwrite.unlink(target, LOCAL_EXAMPLE)
+            print(f"✓ removed {example} (a template for a team; there's none here)")
+        exclude = privatecfg.write_exclude(target)
+    except (OSError, ValueError) as e:  # ValueError: a file that isn't UTF-8
+        print(f"✗ couldn't set up {target} privately: {e}")
+        return 1
+    if gitignore == "linked":
+        print(f"⚠ left {target / '.gitignore'} as it is: it's a link, and git doesn't read a")
+        print(f"  .gitignore that's a link. {privatecfg.EXCLUDE} hides foldyard's files instead.")
+    elif gitignore:
+        print(f"✓ took foldyard's block back out of .gitignore ({gitignore})")
+    if exclude != "unchanged":
+        print(f"✓ hid foldyard's files with {target / privatecfg.EXCLUDE} (this clone only)")
+    if left := privatecfg.unhidden(target):
+        print(f"⚠ git would still show {', '.join(left)}: add it to {privatecfg.EXCLUDE}")
+    if convert and ".fy/" in marked:
+        print("  Worktrees now get their copy from foldyard: `[project].worktree_init` and the")
+        print("  .fy/ script it names can go, as can the private-setup paragraph in system_prompt")
+        print("  (foldyard adds its own).")
+    print("  Private: git sees none of foldyard's files here, and the agent is told so. Next:")
+    print("  `fy config diff`, `fy config adopt`, then `fy box up` (`fy docs private-config`).")
     return 0

@@ -58,7 +58,10 @@ REGISTER: tuple[Feature, ...] = (
         unproven=(
             "no maintainer runs a project under it day to day yet, and CI can't (it needs nested "
             "virtualisation); the box's runtime strip has been seen to matter only once, on a "
-            "podman 6 guest"
+            "podman 6 guest. Compose runs in the VM under it since 0.16.0: the premise that the VM "
+            "user reads nothing a box can't was checked by hand on the x86 rig, but no test "
+            "probes it through the filtered socket yet (#236), and on Linux a box can't create "
+            "files on the checkout when your user's primary gid differs from the VM user's (#234)"
         ),
         graduates_when=(
             "a maintainer has run a real project under it day to day for a month, with nothing "
@@ -80,6 +83,20 @@ REGISTER: tuple[Feature, ...] = (
             "day for a month with nothing filed against it in that time still open"
         ),
         doc_mark="`krunkit` *(experimental)*",
+    ),
+    Feature(
+        key="machine.monitor",
+        value="observe-files",
+        reader="machine_monitor",
+        kinds=(MAY_CHANGE, UNPROVEN),
+        unproven=(
+            "its event volume is measured on one kernel and a few installs only, and no guest has "
+            "loaded its policy in CI yet"
+        ),
+        graduates_when=(
+            "the pilot has measured its volume, and the host-tier e2e loads it and sees a write"
+        ),
+        doc_mark='`"observe-files"` *(experimental)*',
     ),
     Feature(
         key="machine.monitor",

@@ -22,7 +22,8 @@ prefix, caches, the foldyard self-install, and `fy claude` (the launcher).
 
 VALIDATION CAVEAT: box CREATION can't be exercised from inside the box (it would recreate the
 running box). The command assembly is golden-tested (engine mocked) + faithful to the recipe;
-`up`/`build` want a host / fresh-box run. `shell`/`down`/`ps` are safe everywhere.
+`up`/`build` want a host / fresh-box run. `shell`/`ps` are safe everywhere; `down`/`recreate` are
+refused in a box.
 """
 
 from __future__ import annotations
@@ -50,6 +51,8 @@ from typing import IO, NamedTuple
 from . import (
     boximage,
     boxmounts,
+    boxworktree,
+    buildlog,
     config,
     crossinject,
     crossmask,
@@ -63,6 +66,7 @@ from . import (
     stack,
 )
 from .plugins import registry
+from .term import printable
 
 # TOML's bare-key alphabet, and its two non-finite floats — both for `_toml_value`/`_toml_key`,
 # which render `[codex.config]` back into the TOML syntax `codex -c` parses.
@@ -86,6 +90,12 @@ def _ctx():
 
 def _names(ctx) -> tuple[str, str]:
     return f"{ctx.project}-devbox", f"{ctx.project}_default"
+
+
+def shadow_volume(box: str, d: str) -> str:
+    """The named volume box ``box`` mounts over its ``[box].shadow_volumes`` dir ``d``. A worktree a box
+    made takes the name its own box would use (:mod:`foldyard.boxworktree`)."""
+    return f"{box}-shadow-" + d.replace("/", "-").replace(".", "-")
 
 
 def engine_env() -> tuple[str, dict]:
@@ -205,8 +215,8 @@ def _warn_stale_pooled_ports(engine: str, box: str, env: dict) -> None:
     """A running box publishes each worktree it knows on the pooled port baked at create
     (``FY_WORKTREE_PORTS``), else on its band. `fy worktree add <name>` again moves a worktree onto
     the pool, and this box's `WORKTREE=<name> fy up` would still publish the old port. Name each
-    worktree whose port moved since. One added since isn't stale: the box refuses it by name
-    (``stack.PortsUnknown``). Best-effort: silent if anything can't be read."""
+    worktree whose port moved since. One added since isn't stale: the box reads it from the to-box,
+    or refuses it by name (``stack.PortsUnknown``). Best-effort: silent if anything can't be read."""
     try:
         raw = _baked_env(engine, box, env, "FY_WORKTREE_PORTS")
         if raw is None:
@@ -399,6 +409,15 @@ def _mask_gaps(
     unreg = crossmask.unregistered(main)
     # `targets` always adds the main checkout's masks; those are `masks`', not an unregistered one's.
     strays = [m for m in crossmask.targets(checkout, main, wt_root, unreg, dirs)[0] if m.checkout]
+    if strays and _own_box(checkout):  # a box-made one's dirs hold volumes in this box
+        from . import boxworktree
+
+        held: set[str] = set()
+        for n, p in unreg.items():
+            held |= boxworktree.attached(boxworktree.volumes(p, n))
+        strays = [
+            m for m in strays if not any(m.path == h or m.path.startswith(f"{h}/") for h in held)
+        ]
     live = crossinject.check(
         engine,
         box,
@@ -623,7 +642,9 @@ def _ensure_note(engine: str, img: str, env: dict, main: Path, wt_root: Path) ->
             text=True,
             timeout=_DRIFT_TIMEOUT_S,
         )
-        why = None if got.returncode == 0 else (got.stderr or "").strip() or "no output"
+        # The project's own image printed it: the box's, so shown inert.
+        said = (got.stderr or "").strip() or "no output"
+        why = None if got.returncode == 0 else printable(said)
     except subprocess.TimeoutExpired:
         why = f"no answer in {_DRIFT_TIMEOUT_S}s"
     if why:
@@ -651,9 +672,10 @@ def _from_base_image(engine: str, img: str, expected: str, env: dict) -> bool:
 
 
 def _gated_build(
-    cmd: list, tail: list, env: dict, context: str, what: str, *, in_vm: bool = False
+    cmd: list, tail: list, env: dict, context: str, what: str, *, log: str, in_vm: bool = False
 ) -> int:
-    """Run one ``build`` through the build gate (``buildgate``), proxy build-args in between.
+    """Run one ``build`` through the build gate (``buildgate``), proxy build-args in between, its
+    output into the build log ``log`` (``buildlog.BuildLog``), emptied by each attempt.
     ``in_vm``: the client runs in the guest (:mod:`foldyard.guestcompose`), where ``context`` must
     be visible, so it packs what the VM sees."""
 
@@ -666,10 +688,16 @@ def _gated_build(
         for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy") if proxy_url else ():
             proxy_args += ["--build-arg", f"{key}={proxy_url}"]
         full = [*cmd, *proxy_args, *tail]
-        _echo(stack._redact_build_args(full))
-        if in_vm:
-            return guestcompose.stream_podman(full[1:], env, context)
-        return subprocess.run(full, env=env, cwd=context).returncode
+        shown = stack._redact_build_args(full)
+        _echo(shown)
+
+        def into(line: Callable[[str], None]) -> int:
+            if in_vm:
+                return guestcompose.stream_podman(full[1:], env, context, to=line)
+            # Relayed, like the guest's: what a build prints is its Dockerfile's.
+            return guestcompose.stream_here(full, env, context, to=line)
+
+        return buildlog.run_build_logged(log, what, "+ " + shlex.join(shown), into)
 
     from . import buildgate
 
@@ -685,9 +713,8 @@ def _build_img(engine: str, main: Path, env: dict) -> int:
     cmd, tail = boximage.build_parts(engine, img, _box_image_fingerprint(main), context)
     # Only a project's own image moves: its context is the repo, which the box can write. The
     # packaged one's is foldyard's own files, which the VM can't see and the box can't write.
-    packaged = img["dockerfile"] == config.packaged_box_image(img["tag"])["dockerfile"]
-    in_vm = guestcompose.wanted() and not packaged
-    rc = _gated_build(cmd, tail, env, context, "box image build", in_vm=in_vm)
+    in_vm = guestcompose.wanted() and not _packaged(img)
+    rc = _gated_build(cmd, tail, env, context, "box image build", log="box-build", in_vm=in_vm)
     if rc != 0:
         stack._say_registry_logins()
     return rc
@@ -769,6 +796,74 @@ def _image_id_user(engine: str, img: str, env: dict) -> tuple[str, str]:
     return image_id, user.strip()
 
 
+def _packaged(img: dict) -> bool:
+    """Whether ``img`` (a :func:`config.box_image`) is foldyard's packaged generic box."""
+    return img["dockerfile"] == config.packaged_box_image(img["tag"])["dockerfile"]
+
+
+# The image's USER and WORKDIR, each JSON-quoted so neither can split the other.
+_USER_WORKDIR = "[{{json .Config.User}},{{json .Config.WorkingDir}}]"
+# A USER's name or group that is the root the box runs as anyway (an empty group is the user's own).
+_ROOT = frozenset({"", "0", "root"})
+
+
+def _is_root(user: str) -> bool:
+    """Whether a USER (``name``, ``uid``, ``name:group``) asks for root and group root."""
+    name, _, group = user.strip().partition(":")
+    return name in _ROOT and group in _ROOT
+
+
+def _same_dir(workdir: str, checkout: str) -> bool:
+    """Whether a WORKDIR is where the box starts anyway: unset, ``/``, or the checkout, however
+    spelt (``<checkout>/``, ``//``)."""
+    spelt = "/" + os.path.normpath(workdir).lstrip("/") if workdir else "/"
+    return spelt in ("/", checkout)
+
+
+def _image_user_workdir(engine: str, img: str, env: dict) -> tuple[str, str]:
+    """The image's USER and WORKDIR (``("", "")`` when it can't be inspected or says nothing
+    readable). The image is built from a Dockerfile the box can write: both are the box's text."""
+    out = subprocess.run(
+        [engine, "image", "inspect", img, "--format", _USER_WORKDIR],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if out.returncode != 0:
+        return "", ""
+    try:
+        said = json.loads(out.stdout)
+    except ValueError:
+        return "", ""
+    if not (isinstance(said, list) and len(said) == 2 and all(isinstance(s, str) for s in said)):
+        return "", ""
+    return said[0], said[1]
+
+
+def _say_image_overrides(user: str, workdir: str, checkout: str, *, packaged: bool) -> None:
+    """Say which of the image's USER and WORKDIR the box doesn't use (#240). The box always runs
+    as root — in a rootless engine that is the VM's user, the one that can write the checkout —
+    and starts in the checkout at the path it has on your computer, which git worktrees, the
+    engine and the agents' transcripts rely on. foldyard's packaged image sets a WORKDIR for its
+    own build, so nothing of yours is dropped there."""
+    if packaged:
+        return
+    dropped = []
+    if not _is_root(user):
+        dropped.append(f"USER {printable(user)}")
+    if not _same_dir(workdir, checkout):
+        dropped.append(f"WORKDIR {printable(workdir)}")
+    if not dropped:
+        return
+    verb = "aren't" if len(dropped) > 1 else "isn't"
+    print(
+        f"ℹ The box image's {' and '.join(dropped)} {verb} used: the box runs as root (the VM's "
+        f"user, not your computer's root) in the checkout, at its path on your computer "
+        f"({checkout})."
+    )
+    print("  Why: `fy docs configuration`, under [box] image.")
+
+
 def _packages_dockerfile(base: str, user: str, packages: list[str]) -> str:
     """The layer: root for the install (an image may set a USER), then the image's USER back."""
     run = json.dumps(["/bin/sh", "-c", _INSTALL_PACKAGES, "fy-packages", *packages])
@@ -816,9 +911,11 @@ def _ensure_packages_layer(
         dockerfile.write_text(_packages_dockerfile(img, user, packages))
         spec = {"dockerfile": str(dockerfile), "tag": layer}
         cmd, tail = boximage.build_parts(engine, spec, fingerprint, context)
-        rc = _gated_build(cmd, tail, env, context, f"{_PACKAGES_LABEL} build")
+        rc = _gated_build(
+            cmd, tail, env, context, f"{_PACKAGES_LABEL} build", log="box-packages-build"
+        )
     if rc != 0:
-        _err(f"✗ {_PACKAGES_LABEL} build failed (output above) — the box was not started.")
+        _err(f"✗ {_PACKAGES_LABEL} build failed (see above) — the box was not started.")
     return rc, layer
 
 
@@ -895,6 +992,7 @@ def _create_env(
     already-up drift check (:func:`env_drift`) reads too, so the two cannot disagree. The plugins'
     share (proxy, CA, ``[[inject]]`` dummies, agents, gcp) is their ``box_args``, beside it.
     ``env`` is the resolved stack env: the checkout, the env override, the port values."""
+    main = Path(env["MAIN_REPO"]) if env.get("MAIN_REPO") else stack.main_repo()
     env_args = [
         "-e",
         "DOCKER_HOST=unix:///var/run/docker.sock",
@@ -933,6 +1031,10 @@ def _create_env(
         # box runs `fy` for any checkout it mounts, and two names can hash to one offset.
         "-e",
         f"FY_WORKTREE_OFFSETS={json.dumps(stack.worktree_offsets(), sort_keys=True)}",
+        # …and the project's identity as your computer names it (from main's adopted copy), so the
+        # box names its stacks the same way rather than from a tree that may hold an unadopted edit.
+        "-e",
+        f"{config.BAKED_IDENTITY_ENV}={json.dumps(config.worktree_identity(main), sort_keys=True)}",
         # The operator's home, for the in-box `fy verify` mount audit: the box's own HOME is
         # /root or /home/vscode, not the path a leaked host mount would carry.
         "-e",
@@ -1755,12 +1857,18 @@ def claude(args: list[str] | None = None) -> int:
     if not _in_box():
         _err("✗ fy claude runs INSIDE the dev box ('fy box shell' first).")
         _err("  It skips permission prompts and trusts the rootless-machine boundary.")
+        # The box's sessions are archived into this computer's Claude history (`transcripts`), so a
+        # `claude --resume` here offers them, and `--continue` takes the latest unasked: text the box
+        # wrote, read as this Claude's own past.
+        _err("  Running `claude` on your computer instead? Don't resume a box's session there")
+        _err("  (`--resume`, `--continue`, `/resume`): the box wrote it, and that Claude would act")
+        _err("  on it as its own, with your access.")
         return 1
     if not shutil.which("claude"):
         _err("✗ claude not on PATH — add a [claude] table to foldyard.toml, then `fy box up`.")
         return 1
     if not config.claude_keyless():  # no in-box login (ADR-0008, amended 2026-11-18)
-        _err(keyless.no_keyless_block("claude"))
+        _err(keyless.no_keyless_here("claude"))
         return 1
     if not _await_credential("claude", "Claude", config.claude_keyless()):
         return 130
@@ -1948,7 +2056,7 @@ def codex(args: list[str] | None = None) -> int:
         _err("✗ codex not on PATH — add a [codex] table to foldyard.toml, then `fy box up`.")
         return 1
     if not config.codex_keyless():  # no in-box login (ADR-0008, amended 2026-11-18)
-        _err(keyless.no_keyless_block("codex"))
+        _err(keyless.no_keyless_here("codex"))
         return 1
     if not _await_credential("codex", "Codex", config.codex_keyless()):
         return 130
@@ -2033,11 +2141,12 @@ def _step_line(label: str, check: str, run: str) -> str:
 
 
 # foldyard's core dependencies that only the HOST runs: mitmproxy (the egress proxy — the box routes
-# through it, never runs it) and PyJWT (the `github-app` minter, host-side beside the credentials).
+# through it, never runs it), requests (that proxy's 401 re-issue) and PyJWT (the `github-app` minter,
+# host-side beside the credentials).
 # They are core so a plain `uv tool install foldyard` on the host is complete; the box, whose install
 # foldyard drives itself, removes them with a uv override instead. pyproject's `dependencies` must
 # name each (tests/test_box.py pins it), or the override silently stops removing anything.
-HOST_ONLY_DEPS = ("mitmproxy", "pyjwt")
+HOST_ONLY_DEPS = ("mitmproxy", "requests", "pyjwt")
 
 
 def _box_overrides() -> list[str]:
@@ -2296,6 +2405,36 @@ fy_doctor_report || true
 """
 
 
+_REMOUNT_LINES = 50
+
+
+def _remount_box_made(engine: str, box: str, env: dict, checkout: str, main: Path) -> None:
+    """A running box's own worktrees' volumes, which a restart outside foldyard drops: asked of the
+    box (:func:`boxworktree.mount_all`), only where there are such worktrees. Best-effort. What it
+    answers is the box's word (its own foldyard, off its own PATH), so it is printed as that, and
+    with nothing a terminal would act on."""
+    from . import agents
+
+    if not boxworktree.names(main):
+        return
+    cmd = [engine, "exec", "-w", checkout, box, "bash", "-lc", "foldyard worktree remount"]
+    try:
+        got = subprocess.run(
+            cmd, env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=60
+        )
+    except (OSError, subprocess.SubprocessError):
+        return
+    said = [ln for ln in got.stdout.splitlines() if ln.startswith("✓")]
+    for line in said[:_REMOUNT_LINES]:
+        print(f"  in the box: {agents._printable(line, 200)}")
+
+
+def _remount_worktrees() -> str:
+    """The bootstrap's last step before the doctor: a new box starts with none of the box-made
+    worktrees' volumes (:mod:`foldyard.boxworktree`). Best-effort, and quiet where there are none."""
+    return "command -v foldyard >/dev/null 2>&1 && foldyard worktree remount </dev/null || true"
+
+
 def _bootstrap_script(
     checkout: str, here: str, env: dict, subst: dict[str, str] | None = None
 ) -> str:
@@ -2338,6 +2477,7 @@ def _bootstrap_script(
         '[ -n "$_FY_BOOTSTRAP_FAILS" ] '
         '&& printf "⚠ bootstrap: step(s) failed:%s\\n" "$_FY_BOOTSTRAP_FAILS" || true'
     )
+    lines.append(_remount_worktrees())
     lines.append(_doctor_report(checkout))  # LAST: it judges what the steps left behind
     return "\n".join(lines)
 
@@ -2352,7 +2492,7 @@ def _motd(box: str) -> str:
       │    fy claude                   # start the agent, pre-oriented (skips prompts)
       │    fy ps | logs | e2e | verify
       │
-      │  Orientation: foldyard/README.md + DEVELOPMENT.md + docs/
+      │  Orientation: foldyard/README.md + AGENTS.md + docs/
       └──────────────────────────────────────────────────────────────────────
 """
 
@@ -2575,6 +2715,7 @@ def _up(
             )
         _warn_env_drift(engine, box, ctx, quiet)  # every other create-time name
         _warn_mask_gaps(engine, box, ctx)  # and its mounts: shadows + other checkouts' masks
+        _remount_box_made(engine, box, env, checkout, main)
         _warn_predates_box_dirs(engine, box, env)
         _warn_stale_foldyard(engine, box, env)
         if not ensure_harden(engine, box, env):  # a box from before the hygiene gets it here
@@ -2646,8 +2787,7 @@ def _up(
     # workaround): the volume masks the host bind mount at that subpath.
     shadow_args = []
     for d in config.box_shadow_volumes():
-        vn = f"{box}-shadow-" + d.replace("/", "-").replace(".", "-")
-        shadow_args += ["-v", f"{vn}:{checkout}/{d}"]
+        shadow_args += ["-v", f"{shadow_volume(box, d)}:{checkout}/{d}"]
     # …and every OTHER checkout this box binds gets those dirs masked read-only (crossmask): an
     # install there from this box would otherwise land on your computer's disk, shared with your
     # own tools. The worktrees come from the host's registry, never a listing of the mount.
@@ -2785,6 +2925,9 @@ def _up(
             _err("  Look at what is in that slot on your computer, remove it, then `fy box up`.")
             return 1
     print(f"▶ starting long-lived dev box {box} (network {net})…")
+    _say_image_overrides(
+        *_image_user_workdir(engine, img, env), checkout, packaged=_packaged(config.box_image())
+    )
     if config.claude_enabled():
         print(
             f"  claude home → {claude_in_box} (in box); transcripts → {transcripts_dir} (on your computer; survives nuke)"
@@ -2822,14 +2965,24 @@ def _up(
         # until the box hit podman's 2048-pid limit and thread creation aborted its agents.
         "--init",
         img,
-        "sleep",
-        "infinity",
+        *boxworktree.start_argv("sleep", "infinity"),
     ]
     _echo(run)
     # ONLY the create goes through the runsc socket (the runtime is decided by the SOCKET a
     # container is created through, never by a flag the box could omit); probes, exec and the
     # build stay on the stack env — both services share the VM's one libpod store.
-    if subprocess.run(run, env=create_env, stdout=subprocess.DEVNULL).returncode != 0:
+    created = subprocess.run(
+        run,
+        env=create_env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+    )
+    # What the engine said about the box's image, cleaned (its stdout is only the new id).
+    for line in (created.stderr or "").splitlines():
+        guestcompose.show(line)
+    if created.returncode != 0:
         _err("✗ dev box create failed")
         return 1
     if gvisor and sandbox.RUNTIME not in (got := _oci_runtime(engine, box, env)):
@@ -2843,13 +2996,14 @@ def _up(
         return 1
 
     # One-time MONITORED install steps (core foldyard + Claude, plugins, consumer [[box.tools]]),
-    # then warm deps in the background. Output streams through so each step's ✓/⏭/✗ is visible.
+    # then warm deps in the background. Output streams through so each step's ✓/⏭/✗ is visible,
+    # relayed with its control sequences stripped: the steps run the box's tools and code.
     # foldyard self-install resolves its source host-side (vendored repo → editable; else a staged
     # wheel from an editable host install; else a PyPI version pin) so `fy` works even in a repo
     # that doesn't vendor foldyard (e.g. homelab) — never assumes an editable checkout on the mount.
-    subprocess.run(
+    guestcompose.stream_here(
         [engine, "exec", box, "bash", "-lc", _bootstrap_script(checkout, here, env, fy_subst)],
-        env=env,
+        env,
     )
     if not os.environ.get("DEVBOX_SKIP_DEPS") and config.box_warmup():
         print("▶ warming deps in background (log: /tmp/devbox-deps.log inside the box)…")
@@ -2863,10 +3017,18 @@ def _up(
 
 
 def main(cmd: str = "shell", args: list[str] | None = None) -> int:
-    if cmd == "recreate" and config.in_box():
-        # From in here the removal would end this very process half-way, with nothing left to
-        # create the box again.
-        _err("✗ `fy box recreate` removes the box it runs in — run it from your computer.")
+    if cmd in ("recreate", "down") and config.in_box():
+        # From in here the removal would end this very process half-way, and the agent that asked
+        # for it, with nothing left to create the box again. Another worktree's box is refused too:
+        # it may hold somebody else's session. Guidance, not a wall: a box has the engine.
+        if cmd == "recreate":
+            _err("✗ `fy box recreate` removes the box it runs in — run it from your computer.")
+        else:
+            _err(
+                "✗ `fy box down` would end this box, or another worktree's, and every session in "
+                "it — run it from your computer. A worktree you're done with goes, box and all, by "
+                "`fy worktree remove <name>` there; in here that takes the ones a box made."
+            )
         return 1
     # Fail fast on unmet host prereqs before _ctx() creates the machine.
     if cmd in ("up", "recreate"):
@@ -3062,7 +3224,14 @@ def _exec(engine: str, box: str, ctx, env: dict, args: list[str]) -> int:
             return 0
         _err(f"dev box {box} not running — {_start_it(ctx.worktree)}")
         return 1
-    # Login shell so PATH (pnpm/node/uv) matches an attached `fy box shell`.
-    return subprocess.run(
-        [engine, "exec", "-w", os.getcwd(), box, "bash", "-lc", script], env=env
-    ).returncode
+    # Login shell so PATH (pnpm/node/uv) matches an attached `fy box shell`. Relayed: the git hooks
+    # run this during a `git commit` on your computer, and what a hook prints is the box's. Only
+    # what goes to your terminal is cleaned: a file or a pipe gets the bytes as they are, since that
+    # output is data (`> dump.sql`, `| xargs -0`). Nothing changes for the command: with no `-i`
+    # its stdin was never yours, and with no `-t` its output was already a pipe in the box. Its exit
+    # code is the hook's, so a failing one still blocks the commit.
+    return guestcompose.stream_here(
+        [engine, "exec", "-w", os.getcwd(), box, "bash", "-lc", script],
+        env,
+        clean_only_terminals=True,
+    )

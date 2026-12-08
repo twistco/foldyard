@@ -866,21 +866,6 @@ def _order(monkeypatch) -> list[str]:
     return events
 
 
-def test_a_one_off_compose_override_doesnt_stick_to_the_supervisor(monkeypatch):
-    # `MACHINE_COMPOSE=host fy up` is the failure hint's one-off pull. If that run starts the
-    # supervisor, its later recreates would keep the host client, and nothing would say so.
-    monkeypatch.setenv("MACHINE_COMPOSE", "host")
-    seen: dict = {}
-
-    def _fake_popen(cmd, **kw):
-        seen.update(kw["env"])
-        return types.SimpleNamespace(pid=4242)
-
-    monkeypatch.setattr(supervisor.subprocess, "Popen", _fake_popen)
-    assert supervisor._spawn() == 4242
-    assert "MACHINE_COMPOSE" not in seen
-
-
 def test_a_launch_offers_after_the_restart_has_cleared_grants(monkeypatch, tmp_path):
     # Session/once grants end when a supervisor starts. The offer used to run BEFORE that start, so
     # it skipped hosts whose session grant was about to vanish, and an operator's [s]ession/[o]nce
@@ -1118,6 +1103,162 @@ def test_expiry_without_dependents_reverts_only_the_lapsed_axis(isolated_state):
     isolated_state["auth"].write_text(json.dumps(raw))
     mode = supervisor.expire_user_modes()
     assert mode["gcp"] == "off" and mode["github"] == "on"  # unrelated raised axis kept
+
+
+def _backdate(state, axis: str) -> None:
+    from foldyard import devmode
+
+    raw = json.loads(state["auth"].read_text())
+    raw["expires"][axis] = devmode._iso(devmode.now() - timedelta(hours=1))
+    state["auth"].write_text(json.dumps(raw))
+
+
+@pytest.fixture
+def lapse_world(isolated_state, monkeypatch):
+    """A TTL lapse on a real state file, with the seams it must (not) reach recorded: the stack
+    reconcile (compose), the engine, the compose files and the notifications."""
+    from foldyard import config, devmode, stack
+
+    world: dict[str, Any] = {"reconciled": [], "notified": [], "asked": [], "state": isolated_state}
+    monkeypatch.setattr(config, "has_compose_stack", lambda: True)
+
+    def asked(what):
+        return lambda *a, **k: world["asked"].append(what)
+
+    monkeypatch.setattr(
+        stack, "reconcile_posture", lambda *a, **k: world["reconciled"].append(a) or True
+    )
+    monkeypatch.setattr(devmode, "ps_labels", asked("engine"))
+    monkeypatch.setattr(stack, "resolve", asked("compose files"))
+    monkeypatch.setattr(stack, "_service_profiles", asked("compose files"))
+    monkeypatch.setattr(supervisor, "_notify", lambda t, b: world["notified"].append((t, b)))
+    return world
+
+
+def _lapse(world, settles: bool = False) -> None:
+    """gcp=user (over llm=record when ``settles``), its TTL backdated, as set from `fy mode`."""
+    from foldyard import devmode
+
+    devmode.set_mode({"gcp": "sa", **({"llm": "record"} if settles else {})})
+    devmode.set_mode({"gcp": "user"}, ttl=60)
+    world["reconciled"].clear()
+    _backdate(world["state"], "gcp")
+
+
+def _lapse_record() -> Any:
+    from foldyard import config
+
+    path = config.stack_lapse_file()
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+@pytest.mark.parametrize("settles", [False, True])
+def test_an_expiry_never_runs_compose_nor_asks_the_engine_or_the_files(lapse_world, settles):
+    # Compose from the tick can outlast the heartbeat (a stale one gets the supervisor restarted)
+    # and the box can stall it (a FIFO for a compose file): an expiry writes the mode, stops the
+    # token service, and records the lapse — whether or not it also lowers a dependent switch
+    # (llm=record without gcp), which used to reconcile from here. Whether the stack has caught
+    # up is `fy doctor`'s to ask.
+    _lapse(lapse_world, settles)
+
+    mode = supervisor.expire_user_modes()
+
+    assert mode["gcp"] == "off" and mode["llm"] == "off"
+    assert lapse_world["reconciled"] == [] and lapse_world["asked"] == []
+
+
+def test_a_lapse_that_changes_the_stack_is_told_and_recorded(lapse_world):
+    from foldyard import config, devmode
+
+    _lapse(lapse_world)
+
+    supervisor.expire_user_modes()
+
+    ((title, body),) = lapse_world["notified"]
+    assert config.project() in title and "gcp=user lapsed" in title
+    assert devmode.mode_blurb()[("gcp", "user")] in body  # the plugin's own words for the level
+    assert devmode.LAPSE_FIX in body and "if the stack is running" in body
+    record = _lapse_record()
+    assert [(e["switch"], e["level"]) for e in record["lapsed"]] == [("gcp", "user")]
+
+
+def test_a_cascaded_switch_is_named_with_the_lapse(lapse_world):
+    _lapse(lapse_world, settles=True)
+
+    supervisor.expire_user_modes()
+
+    ((title, body),) = lapse_world["notified"]
+    assert "gcp=user lapsed" in title and "llm" not in title
+    assert "llm=record" in body and "lowered with it" in body
+
+
+def test_a_lapse_that_shapes_no_stack_is_not_news(lapse_world):
+    # github-user is an [[inject]] emergency switch: the proxy injects it, compose never sees it.
+    from foldyard import devmode
+
+    devmode.set_mode({"github-user": "on"}, ttl=60)
+    _backdate(lapse_world["state"], "github-user")
+
+    mode = supervisor.expire_user_modes()
+
+    assert mode["github-user"] == "off"
+    assert lapse_world["notified"] == [] and _lapse_record() is None
+
+
+def test_a_lapse_in_a_project_without_a_stack_is_not_news(lapse_world, monkeypatch):
+    from foldyard import config
+
+    monkeypatch.setattr(config, "has_compose_stack", lambda: False)
+    _lapse(lapse_world)
+
+    supervisor.expire_user_modes()
+
+    assert lapse_world["notified"] == [] and _lapse_record() is None
+
+
+def test_a_supervisor_that_dies_before_the_mode_write_tells_it_next_tick(lapse_world, monkeypatch):
+    from foldyard import devmode
+
+    _lapse(lapse_world)
+    real = devmode.set_mode
+
+    def dies(*_a, **_k):
+        raise KeyboardInterrupt  # killed between the record and the mode write
+
+    monkeypatch.setattr(devmode, "set_mode", dies)
+    with pytest.raises(KeyboardInterrupt):
+        supervisor.expire_user_modes()
+    assert _lapse_record() is not None and lapse_world["notified"] == []
+    monkeypatch.setattr(devmode, "set_mode", real)
+
+    supervisor.expire_user_modes()  # the restarted supervisor finds the lapse again
+
+    ((title, _),) = lapse_world["notified"]
+    assert "gcp=user lapsed" in title
+    assert [e["switch"] for e in _lapse_record()["lapsed"]] == ["gcp"]
+
+
+def test_a_second_lapse_keeps_the_first_in_the_record_and_tells_only_itself(lapse_world):
+    from foldyard import config
+
+    _lapse(lapse_world)
+    earlier = {
+        "lapsed": [{"switch": "llm", "level": "record", "label": "x", "at": "y"}],
+        "since": 1,
+    }
+    config.stack_lapse_file().parent.mkdir(parents=True, exist_ok=True)
+    config.stack_lapse_file().write_text(json.dumps(earlier))
+
+    supervisor.expire_user_modes()
+
+    record = _lapse_record()
+    assert [(e["switch"], e["level"]) for e in record["lapsed"]] == [
+        ("llm", "record"),
+        ("gcp", "user"),
+    ]
+    assert record["since"] != 1
+    ((title, body),) = lapse_world["notified"]
+    assert "gcp=user" in title and "llm" not in body  # only the news is pushed
 
 
 # ── capability probes (consolidation proposal B) ─────────────────────────────────────────
@@ -2420,6 +2561,39 @@ def test_logs_tails_the_last_n_lines(monkeypatch, tmp_path, capsys):
     log.write_text("".join(f"line {i}\n" for i in range(100)))
     assert supervisor.logs(lines=3) == 0
     assert capsys.readouterr().out == "line 97\nline 98\nline 99\n"
+
+
+# What reaches the log can carry terminal control sequences: a child daemon's output is written
+# straight into it, and an older foldyard wrote box-chosen names raw. `fy host logs` writes each
+# line with them gone (a colour code too), tabs kept.
+_RAW_LINE = "a\x1b]52;c;aGk=\x07 \x1b[31mred\x1b[0m\tb\x9b2J\N{RIGHT-TO-LEFT OVERRIDE}c\r\n"
+_CONTROLS = {"\x1b", "\x07", "\x9b", "\r", "\N{RIGHT-TO-LEFT OVERRIDE}"}
+
+
+def test_logs_writes_each_line_inert(monkeypatch, tmp_path, capsys):
+    _, _, log = _verbs(monkeypatch, tmp_path)
+    log.write_text(f"first\n{_RAW_LINE}last\n")
+    assert supervisor.logs() == 0
+    out = capsys.readouterr().out
+    assert out == "first\na]52;c;aGk= red\tb2Jc\nlast\n"
+
+
+def test_logs_follow_writes_what_arrives_inert(monkeypatch, tmp_path, capsys):
+    _, _, log = _verbs(monkeypatch, tmp_path)
+    log.write_text("first\n")
+    naps: list[float] = []
+
+    def nap(seconds: float) -> None:
+        if naps:
+            raise KeyboardInterrupt
+        naps.append(seconds)
+        with log.open("a") as f:
+            f.write(_RAW_LINE)
+
+    monkeypatch.setattr(supervisor.time, "sleep", nap)
+    assert supervisor.logs(follow=True) == 0
+    out = capsys.readouterr().out
+    assert "red\tb" in out and not _CONTROLS & set(out)
 
 
 def test_logs_without_a_log_says_so(monkeypatch, tmp_path, capsys):

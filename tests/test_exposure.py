@@ -615,6 +615,59 @@ def test_a_vscode_workspace_file_is_named_as_ignored(checkout):
     assert "[vscode] extensions" in rendered(cfg)
 
 
+def test_a_compose_host_line_is_named_as_ignored(checkout):
+    """`[machine] compose = "host"` was the default until 0.16.0: the client runs in the VM now,
+    whatever the line says. Said, never refused: a config that has it keeps working."""
+    cfg = checkout(BASE + 'passthrough = []\n\n[machine]\ncompose = "host"\n')
+    exp = collect(cfg)
+
+    [(key, values, fix, origin)] = exp.ignored
+    assert key == "[machine] compose" and values == ["'host'"] and origin == exposure.SHARED
+    assert "0.16.0" in fix and "always runs in the VM" in fix
+    assert exposure.doctor_row(exp)[0] is None  # WARN
+
+
+@pytest.mark.parametrize("value", ['"vm"', '" VM "'])
+def test_a_compose_vm_line_says_what_happens_anyway(checkout, value):
+    cfg = checkout(BASE + f"passthrough = []\n\n[machine]\ncompose = {value}\n")
+    assert collect(cfg).ignored == []
+
+
+def test_the_old_registry_login_opt_in_is_named_as_ignored(checkout):
+    """`FY_REGISTRY_AUTH_FILE` in compose_env handed a login to the compose client on your
+    computer. That client is gone, so the name widens nothing and fetches nothing."""
+    cfg = checkout(
+        '[project]\nname = "acme"\ncompose_env = ["NPM_TOKEN", "FY_REGISTRY_AUTH_FILE"]\n\n'
+        "[proxy]\npassthrough = []\n"
+    )
+    exp = collect(cfg)
+
+    [(key, values, fix, _origin)] = exp.ignored
+    assert key == "FY_REGISTRY_AUTH_FILE in [project] compose_env"
+    assert values == ["FY_REGISTRY_AUTH_FILE"]
+    assert "run in the VM" in fix and "Private images" in fix
+    assert "`FY_REGISTRY_AUTH_FILE in [project] compose_env` is IGNORED" in exp.concerns[0]
+
+
+def test_a_port_named_like_what_foldyard_reads_is_named_as_ignored(checkout):
+    """`[ports] IN_DEVBOX = 1` reads like a port and would have been exported to your recipes,
+    putting the next `fy up` on your computer on the in-box path. It is ignored, and said."""
+    cfg = checkout(BASE + "passthrough = []\n\n[ports]\nAPP_PORT = 3000\nIN_DEVBOX = 1\n")
+    exp = collect(cfg)
+
+    [(key, values, fix, origin)] = exp.ignored
+    assert key == "[ports]" and values == ["IN_DEVBOX"] and origin == exposure.SHARED
+    assert "never exported" in fix
+    assert exposure.doctor_row(exp)[0] is None  # WARN
+    assert "[ports] *_PORT numbers" in rendered(cfg)  # the footer vouches only for what's passed
+
+
+def test_a_port_key_that_isnt_a_ports_name_is_named_as_ignored(checkout):
+    cfg = checkout(BASE + "passthrough = []\n\n[ports]\nAPP_PORT = 3000\nPYTHONPATH = 3001\n")
+    [(key, values, _fix, _origin)] = collect(cfg).ignored
+    assert key == "[ports]" and values == ["PYTHONPATH"]
+
+
 def test_an_old_key_spelling_is_honoured_but_named_with_its_new_name(checkout):
     """Renamed keys are aliases (config.RENAMED_KEYS), so this is a nudge, not a gap — but it has to
     be SAID, or nobody ever renames them and the alias can never be dropped."""
@@ -760,3 +813,52 @@ def test_a_recommend_that_is_not_a_list_is_reported_too(checkout):
     exp = collect(checkout(BASE + 'recommend = "pypi.org"\n'))
     assert exp.recommended == [] and exp.recommend_dropped == ["'pypi.org'"]
     assert exposure.doctor_row(exp)[0] is None  # WARN: config that reads as an ask and isn't
+
+
+# ── what the repo wrote is shown, never obeyed by the terminal ────────────────────────
+
+
+# A clipboard write (OSC 52), a line erase that can hide the entry before it, and a C1 CSI.
+TOML_ESC = r"\u001b]52;c;eA==\u0007\u001b[2K\u009b"
+
+
+def _controls(text: str) -> bool:
+    return any(c in text for c in "\x1b\x07\x9b")
+
+
+def test_config_text_carrying_escapes_is_shown_as_text_in_the_report(checkout):
+    # The report exists to show what the repo asks for: an entry made of escapes could erase the
+    # line naming the widening before it. Every value stays what the proxy matches; only the
+    # printed copy is escaped.
+    cfg = checkout(
+        BASE + f'passthrough = ["evil{TOML_ESC}.example", "@nope{TOML_ESC}"]\n'
+        f'allow = ["old{TOML_ESC}.example"]\n'
+        f'recommend = [{{ host = "pypi.org", why = "deps{TOML_ESC}" }}]\n'
+        f'\n[machine]\nbackend = "lima"\nfirewall = true\nfirewall_allow = '
+        f'[{{ to = "34.147.131.70", port = 3307, why = "SQL{TOML_ESC}" }}]\n'
+        f'\n[claude.settings]\n"key{TOML_ESC}" = 1\n'
+    )
+    exp = collect(cfg)
+    assert exp.literals == ["evil\x1b]52;c;eA==\x07\x1b[2K\x9b.example"]  # the data, as written
+    # A why is only ever shown (here, and by `fy verify`'s firewall rows), so it's read as text.
+    assert [why for _to, _port, why in exp.openings] == ["SQL\\x1b]52;c;eA==\\x07\\x1b[2K\\x9b"]
+    body = rendered(cfg)
+    assert not _controls(body)
+    for shown in ("evil\\x1b]52", "@nope\\x1b]52", "old\\x1b]52", "deps\\x1b]52", "SQL\\x1b]52"):
+        assert shown in body, shown
+    assert "key\\x1b]52" in body
+    ok, _name, detail = exposure.doctor_row(exp)
+    assert ok is None and "@nope\\x1b]52" in detail and not _controls(detail)
+
+
+# ── a file of the tree's that isn't read ─────────────────────────────────────────────────
+
+
+def test_a_local_file_that_isnt_read_is_named_not_reported_as_absent(checkout, special):
+    # Nothing adopted, so the widenings are the working tree's: an overlay the box made a FIFO
+    # read as absent, and the report would describe a config without it as if that were all.
+    cfg = checkout(BASE + 'passthrough = ["a.example"]\n')
+    special(cfg.repo_root / "foldyard.local.toml", "fifo")
+    exp = special.promptly(lambda: collect(cfg))
+    assert any("foldyard.local.toml isn't read: not a regular file" in c for c in exp.concerns)
+    assert "foldyard.local.toml isn't read: not a regular file" in rendered(cfg)

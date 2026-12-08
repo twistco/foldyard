@@ -5,6 +5,7 @@ nothing reads the real repo or ~/.foldyard."""
 from __future__ import annotations
 
 import re
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -321,6 +322,67 @@ def test_project_falls_back_to_dir_name_lowercased(fresh_config, tmp_path):
     repo.mkdir()
     fresh_config(FOLDYARD_REPO=repo, FOLDYARD_PROJECT=None)
     assert config.project() == "coolrepo"
+
+
+# tomllib recurses once per nesting level (about 2 frames each), so this raises RecursionError,
+# not TOMLDecodeError: about 500 levels is its limit from a fresh stack
+_TOO_DEEP = "x = " + "[" * 5000 + "]" * 5000 + "\n"
+
+
+@pytest.mark.parametrize("text", ["[project\n", _TOO_DEEP], ids=["broken", "too-deep"])
+def test_a_tree_config_that_doesnt_parse_reads_as_empty(fresh_config, tmp_path, text):
+    # The box writes the tree's config: however it fails to parse, it contributes nothing, never
+    # a traceback from every verb that reads it.
+    repo = tmp_path / "CoolRepo"
+    repo.mkdir()
+    (repo / "foldyard.toml").write_text(text)
+    fresh_config(FOLDYARD_REPO=repo, FOLDYARD_PROJECT=None)
+    assert config.project() == "coolrepo"
+
+
+def test_too_deep_toml_is_refused_as_a_decode_error():
+    # One shape of failure for every reader that already handles TOMLDecodeError.
+    with pytest.raises(tomllib.TOMLDecodeError, match="nested too deep to read"):
+        config.loads_toml(_TOO_DEEP)
+    assert config.loads_toml("a = [[1]]\n") == {"a": [[1]]}
+
+
+def _from_depth(frames: int, fn):
+    """``fn()`` called ``frames`` Python frames deeper than here."""
+    return fn() if frames == 0 else _from_depth(frames - 1, fn)
+
+
+def _verdict(text: str) -> str:
+    try:
+        config.loads_toml(text)
+    except tomllib.TOMLDecodeError as e:
+        return str(e)
+    return "read"
+
+
+@pytest.mark.parametrize("levels", range(100, 640, 20))
+def test_how_deep_a_file_may_nest_is_a_property_of_its_bytes(levels):
+    # tomllib's limit is the caller's stack plus the file's nesting: called directly, ~470 levels
+    # read from a shallow caller and not from one 300 frames deeper. Adoption (the launch gate)
+    # and the readers of the pin (the supervisor, the TUI) parse from different depths, so a file
+    # adopted at one could be read as EMPTY at another, its narrowings dropped with it.
+    text = "x = " + "[" * levels + "]" * levels + "\n"
+    shallow = _verdict(text)
+    assert [_from_depth(frames, lambda: _verdict(text)) for frames in (300, 600)] == [shallow] * 2
+
+
+def test_a_config_nested_as_deep_as_a_real_one_reads():
+    assert config.loads_toml("x = " + "[" * 100 + "]" * 100 + "\n")["x"]
+
+
+def test_too_deep_can_be_copied_and_pickled():
+    import copy
+    import pickle
+
+    with pytest.raises(config.TooDeep) as caught:
+        config.loads_toml(_TOO_DEEP)
+    for again in (copy.copy(caught.value), pickle.loads(pickle.dumps(caught.value))):
+        assert isinstance(again, config.TooDeep) and str(again) == "nested too deep to read"
 
 
 def test_dev_vm_dir_default_is_repo_root(fresh_config, tmp_path):
@@ -651,6 +713,8 @@ def test_machine_monitor_defaults_off_and_env_wins(fresh_config, tmp_path):
     assert config.machine_monitor() == "observe"
     fresh_config(MACHINE_MONITOR="off")
     assert config.machine_monitor() == "off"
+    fresh_config(MACHINE_MONITOR="observe-files")
+    assert config.machine_monitor() == "observe-files"
 
 
 def test_machine_monitor_rejects_anything_but_the_known_levels(fresh_config, tmp_path):
@@ -1014,6 +1078,54 @@ def test_port_bases_from_toml_else_empty(fresh_config, tmp_path):
     assert config.port_bases() == {"APP_PORT": 3000, "PG_PORT": 5533}
 
 
+_RESERVED_PORTS = (
+    "IN_DEVBOX = 1\nDOCKER_HOST = 2\nCONTAINER_HOST = 3\nREGISTRY_AUTH_FILE = 4\n"
+    "FY_PROXY_PORT = 5\nFOLDYARD_REPO = 6\nMACHINE_RUNTIME = 7\nPODMAN_MACHINE = 8\n"
+    'HTTPS_PROXY = 9\nPATH = 10\n"A=B" = 11\nGCP_MINTER_PORT = 12\nDOCKER_PORT = 13\n'
+)
+
+
+def test_a_port_named_like_what_foldyard_reads_is_never_a_port(fresh_config, tmp_path):
+    # [ports] keys are exported (`fy shellenv`) and passed into the box: `IN_DEVBOX = 1` would make
+    # the next `fy up` on your computer take the in-box path (a compose client here, no clamp, the
+    # working tree's config). A name foldyard, the engine or its connection reads is ignored.
+    (tmp_path / "foldyard.toml").write_text(
+        '[ports]\nAPP_PORT = 3000\nPG_PORT = { base = 5533, worktrees = "5534-5536" }\n'
+        + _RESERVED_PORTS
+        + '[ports.WORKTREE]\nbase = 7000\nworktrees = "7001-7002"\n'
+    )
+    fresh_config(FOLDYARD_REPO=tmp_path)
+    assert config.port_bases() == {"APP_PORT": 3000, "PG_PORT": 5533}
+    assert set(config.port_pools()) == {"PG_PORT"}
+    assert config.ignored_port_keys() == sorted(
+        ["IN_DEVBOX", "DOCKER_HOST", "CONTAINER_HOST", "REGISTRY_AUTH_FILE", "FY_PROXY_PORT",
+         "FOLDYARD_REPO", "MACHINE_RUNTIME", "PODMAN_MACHINE", "HTTPS_PROXY", "PATH", "A=B",
+         "WORKTREE", "GCP_MINTER_PORT", "DOCKER_PORT"]
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "name", ["APP_PORT", "PG_PORT", "SUPABASE_DB_PORT", "GCS_HTTPS_PORT", "PORT", "PORT_2"]
+)
+def test_a_ports_name_says_port(name):
+    assert not config.ignored_port_key(name)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        # Each, exported to a recipe that then runs `fy up` or git, runs what the box wrote:
+        "PYTHONPATH", "BASH_ENV", "GIT_CONFIG_GLOBAL", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES",
+        "TMPDIR", "COMPOSE_PROFILES", "UV_PYTHON", "MAIN_REPO", "SSH_AUTH_SOCK", "LIMA_HOME",
+        # …and the names that only look like one.
+        "app_port", "SPORT", "PORTAL", "PORTS", "APP_PORTS", "_PORT", "PORT_", "APP__PORT",
+    ],
+)  # fmt: skip
+def test_only_a_ports_name_can_be_a_port(name):
+    # An allow-list, not a deny-list: every other environment name changes something.
+    assert config.ignored_port_key(name)
+
+
 def test_port_bases_empty_without_table(fresh_config, tmp_path):
     fresh_config(FOLDYARD_REPO=tmp_path)
     assert config.port_bases() == {}
@@ -1116,7 +1228,7 @@ def test_a_retired_github_table_is_found_in_the_resolved_config(fresh_config, tm
 
 def test_a_retired_github_table_only_in_the_tree_is_not_read_on_the_host(fresh_config, tmp_path):
     # The refusal reads the ADOPTED copy only. A tree read would let anything that can write the
-    # checkout block the operator's `fy up` (a host consequence, however narrow — CLAUDE.md's
+    # checkout block the operator's `fy up` (a host consequence, however narrow — docs/dev/invariants.md's
     # "repo config is never live input to the host"), and it buys nothing: the adopt gate runs
     # first, so a table in the tree is shown in `fy config diff` and refused once adopted.
     (tmp_path / "foldyard.toml").write_text(_OLD_GITHUB)
@@ -1421,3 +1533,26 @@ def test_vscode_settings_refuse_what_json_cannot_carry(fresh_config, tmp_path, b
     fresh_config(FOLDYARD_REPO=tmp_path)
     with pytest.raises(SystemExit, match=rf"\[vscode\.settings\] {re.escape(where)}:"):
         config.vscode_settings()
+
+
+# ── a checkout's TOML swapped for a file that never ends ──────────────────────────────────
+
+
+@pytest.mark.parametrize("kind", ["fifo", "endless", "device"])
+@pytest.mark.parametrize("name", ["foldyard.toml", "foldyard.local.toml"])
+def test_a_special_file_for_the_tree_config_reads_as_absent_promptly(tmp_path, special, kind, name):
+    # The supervisor, the TUI's cards and every worktree_config read these: a FIFO would block
+    # the open, one being written to (a link to /dev/zero, too) read without end. The device
+    # link is safe to plant here: the read checks for a regular file before it reads a byte.
+    (tmp_path / "foldyard.toml").write_text('[project]\nname = "a"\n')
+    special(tmp_path / name, kind)
+    expected = {} if name == "foldyard.toml" else {"project": {"name": "a"}}
+    assert special.promptly(lambda: config._tree_toml(tmp_path)) == expected
+
+
+def test_a_tree_config_linked_to_a_regular_file_is_still_read(tmp_path):
+    shared = tmp_path / "shared.toml"
+    shared.write_text('[project]\nname = "a"\n')
+    (tmp_path / "repo").mkdir()
+    (tmp_path / "repo" / "foldyard.toml").symlink_to(shared)
+    assert config._tree_toml(tmp_path / "repo") == {"project": {"name": "a"}}

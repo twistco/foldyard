@@ -759,6 +759,25 @@ def test_the_no_keyless_refusal_names_the_personal_file_and_the_kinds(table, kin
     assert "foldyard.local.toml" in text and kinds in text and "api-key" in text
 
 
+def test_the_no_keyless_refusal_in_a_worktree_says_how_to_bring_mains_file_along():
+    # main's foldyard.local.toml may already say it; the worktree's copy is what's missing.
+    text = keyless.no_keyless_block("claude", worktree="feat")
+    assert "fy worktree init feat" in text and "main" in text
+    assert "fy worktree init" not in keyless.no_keyless_block("claude")
+
+
+def test_a_worktree_with_its_own_local_toml_is_told_to_edit_it_not_to_init():
+    # `fy worktree init` keeps a file already there, so it can't fix this one.
+    text = keyless.no_keyless_block("claude", worktree="feat", has_local=True)
+    assert "fy worktree init" not in text and "foldyard.local.toml" in text
+
+
+def test_the_no_keyless_refusal_prints_a_box_made_worktree_name_inert():
+    # The name is a directory the box can make.
+    text = keyless.no_keyless_block("codex", worktree="x\x1b]0;pwned\x07")
+    assert "\x1b" not in text and "\x07" not in text
+
+
 def test_a_claude_state_file_elsewhere_is_read_where_given(tmp_path):
     (tmp_path / "home").mkdir()
     state = tmp_path / "home" / ".claude.json"

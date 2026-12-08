@@ -7,6 +7,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -17,7 +18,17 @@ from typing import Any
 import pytest
 
 import foldyard
-from foldyard import box, boximage, config, crossinject, crossmask, stack, supervisor
+from foldyard import (
+    box,
+    boximage,
+    boxworktree,
+    buildlog,
+    config,
+    crossinject,
+    crossmask,
+    stack,
+    supervisor,
+)
 
 
 class _Proc:
@@ -28,7 +39,7 @@ class _Proc:
 
 
 @pytest.fixture
-def fake(tmp_path, monkeypatch):
+def fake(tmp_path, monkeypatch, guest_here):
     """A resolved box context + [box] config, with subprocess.run recorded/dispatched."""
     main = tmp_path / "repo"
     main.mkdir()
@@ -162,6 +173,9 @@ def fake(tmp_path, monkeypatch):
         # tools step or an agent added one); the drift check must never ask it.
         "box_locales": [],
         "image_probe_rc": 0,  # the `run --rm <image>` probe's exit status
+        # The image's own USER and WORKDIR, which the box overrides and says so (#240); None →
+        # the inspect fails.
+        "image_user_workdir": ["", ""],
     }
 
     envs: list[dict | None] = []
@@ -189,6 +203,9 @@ def fake(tmp_path, monkeypatch):
             ]
             env_list = [f"{k}={v}" for k, v in state["box_config_env"].items()]
             return _Proc(0, f"{json.dumps(env_list)}\nsha256:boximg\n{json.dumps(mounts)}\n")
+        if cmd[1:3] == ["image", "inspect"] and box._USER_WORKDIR in cmd:
+            said = state["image_user_workdir"]
+            return _Proc(1, "", "no such image") if said is None else _Proc(0, json.dumps(said))
         if cmd[1:3] == ["image", "inspect"] and "{{json .Config.Env}}" in cmd:
             return _Proc(0, json.dumps([f"{k}={v}" for k, v in state["box_image_env"].items()]))
         if cmd[1] == "exec" and "locale -a" in cmd[-1]:
@@ -233,6 +250,15 @@ def fake(tmp_path, monkeypatch):
         return _Proc(0)
 
     monkeypatch.setattr(box.subprocess, "run", fake_run)
+    # What box relays to your terminal (a build, the bootstrap) reaches whatever stand-in engine is
+    # installed when it is asked (a test may wrap this one), recorded in `relayed`, never run.
+    relayed: list[list[str]] = []
+
+    def stream_here(cmd, env, cwd=None, on_spawn=None, *, clean_only_terminals=False, **_):
+        relayed.append(cmd)
+        return box.subprocess.run(cmd, env=env, cwd=cwd).returncode
+
+    monkeypatch.setattr(box.guestcompose, "stream_here", stream_here)
     # down/ps gate on a reachable engine before resolving (never provision a VM to tear down);
     # the golden tests fake the engine, so the gate passes. The gating itself is tested below.
     monkeypatch.setattr(stack, "engine_reachable", lambda *a, **k: True)
@@ -250,6 +276,7 @@ def fake(tmp_path, monkeypatch):
         "hosted": hosted,
         "readiness": readiness,
         "mirror": mirror,
+        "relayed": relayed,
     }
 
 
@@ -380,7 +407,17 @@ def test_up_assembles_run(fake):
     assert "--name" in run and "tangible-podman-devbox" in run
     assert "--network" in run and "tangible-podman_default" in run
     assert run[run.index("-w") + 1] == str(fake["main"])
-    assert run[-4:] == ["--init", "img:tag", "sleep", "infinity"]  # PID 1 reaps orphans
+    # PID 1 reaps orphans; the start remounts box-made worktrees' volumes, beside the sleep
+    assert run[-8:] == [
+        "--init",
+        "img:tag",
+        "sh",
+        "-c",
+        boxworktree.START,
+        "sh",
+        "sleep",
+        "infinity",
+    ]
     # config-driven [box] bits
     assert any("shadow-data--venv" in tok for tok in run)  # shadow vol (tr '/.' '--')
     assert "tangible-podman-shared-pnpm:/home/vscode/.local/share/pnpm/store" in run  # cache
@@ -395,6 +432,88 @@ def test_up_assembles_run(fake):
     assert "--label" in run and "gcp.serviceAccount=box@p.iam.gserviceaccount.com" in run
     # clean DOCKER_CONFIG (default on) — sidesteps the editor-attach credsStore helper
     assert "DOCKER_CONFIG=/home/vscode/.docker-fy" in run
+
+
+# ── the image's USER and WORKDIR, which the box overrides (#240) ──────────────────────────────
+
+
+def test_up_says_the_image_user_and_workdir_it_overrides(fake, capsys):
+    fake["state"]["image_user_workdir"] = ["dev", "/workspace"]
+    assert box.main("up") == 0
+    out = capsys.readouterr().out
+    note = [line for line in out.splitlines() if line.startswith("ℹ")]
+    assert len(note) == 1
+    assert "USER dev" in note[0] and "WORKDIR /workspace" in note[0]
+    assert str(fake["main"]) in note[0]
+    assert "`fy docs configuration`" in out
+    # …and the create still runs as root, in the checkout: the note reports, it changes nothing.
+    run = _find(fake["calls"], has=["run", "-d", "sleep"])[0]
+    assert run[run.index("--user") + 1] == "0"
+    assert run[run.index("-w") + 1] == str(fake["main"])
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        ["", ""],  # an image that sets neither
+        ["root", ""],
+        ["0:0", ""],
+        ["root:root", "/"],  # `/` is what a container starts in with no WORKDIR
+        ["root:", "//"],  # an empty group is the user's own; `//` is `/`
+        ["0:", ""],
+        None,  # the inspect fails: nothing to say, and the create goes ahead
+    ],
+)
+def test_up_says_nothing_when_the_image_asks_for_what_the_box_does(fake, capsys, said):
+    fake["state"]["image_user_workdir"] = said
+    assert box.main("up") == 0
+    assert "ℹ" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("tail", ["", "/", "//", "/."])
+def test_up_says_nothing_of_a_workdir_that_is_the_checkout(fake, capsys, tail):
+    fake["state"]["image_user_workdir"] = ["", f"{fake['main']}{tail}"]
+    assert box.main("up") == 0
+    assert "ℹ" not in capsys.readouterr().out
+
+
+def test_up_names_a_root_user_with_another_group(fake, capsys):
+    # The box runs as gid 0 too, so an image asking for root with group 1000 doesn't get it.
+    fake["state"]["image_user_workdir"] = ["root:1000", ""]
+    assert box.main("up") == 0
+    assert "USER root:1000" in capsys.readouterr().out
+
+
+def test_up_names_only_what_the_image_set(fake, capsys):
+    fake["state"]["image_user_workdir"] = ["1000:1000", ""]
+    assert box.main("up") == 0
+    note = [line for line in capsys.readouterr().out.splitlines() if line.startswith("ℹ")]
+    assert len(note) == 1 and "USER 1000:1000" in note[0] and "WORKDIR" not in note[0]
+
+
+def test_up_says_nothing_on_a_box_already_up(fake, capsys):
+    fake["state"]["image_user_workdir"] = ["dev", "/workspace"]
+    fake["state"]["running"] = True
+    assert box.main("up") == 0
+    assert "ℹ" not in capsys.readouterr().out
+
+
+def test_the_image_user_and_workdir_reach_you_inert(capsys):
+    # The image is built from a Dockerfile the box can write, so its USER and WORKDIR are its own.
+    hostile = "\x1b]52;c;ZXZpbA==\x07\x9b2K‮[@click=app.screenshot('x','/p')]"
+    box._say_image_overrides(hostile, f"/w{hostile}", "/c", packaged=False)
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and "\x9b" not in out and "‮" not in out
+    assert "USER" in out and "WORKDIR" in out
+
+
+def test_the_packaged_image_workdir_is_foldyards_own(capsys):
+    # foldyard's generic box sets WORKDIR /workspace for its own build; nothing of yours is dropped.
+    box._say_image_overrides("", "/workspace", "/c", packaged=True)
+    assert capsys.readouterr().out == ""
+    packaged = config.packaged_box_image("t:latest")
+    assert box._packaged(packaged)
+    assert not box._packaged({"dockerfile": "box.Dockerfile", "tag": "t:latest"})
 
 
 def _env_values(run: list[str]) -> list[str]:
@@ -649,6 +768,35 @@ def test_up_builds_image_when_absent_then_installs_and_warms(fake):
     assert any(c[2] == "-d" for c in execs)  # detached deps warm-up
 
 
+def test_what_the_box_chose_reaches_your_terminal_through_the_cleaner(fake):
+    # The build reads the box's Dockerfile (a consumer's own, or its [box].packages layer) and the
+    # bootstrap runs the box's tools and an in-box `foldyard doctor` from the checkout: what they
+    # print is relayed with its control sequences stripped, never handed your terminal.
+    assert box.main("up") == 0
+    builds = [c for c in fake["calls"] if c[1] == "build"]
+    bootstrap = [c for c in fake["calls"] if c[1] == "exec" and c[2] != "-d" and "-lc" in c]
+    bootstrap = [c for c in bootstrap if "foldyard" in c[-1] and "doctor" in c[-1]]
+    assert builds and bootstrap
+    assert all(c in fake["relayed"] for c in [*builds, *bootstrap])
+
+
+def test_a_failed_creates_engine_error_reaches_your_terminal_inert(fake, monkeypatch, capsys):
+    # The image is the box's (its entrypoint, its config): what the engine says about it on
+    # stderr is shown, cleaned, before foldyard's own line.
+    real = box.subprocess.run
+
+    def failing(cmd, **kw):
+        if cmd[1:3] == ["run", "-d"]:
+            return _Proc(125, "", "\x1b]52;c;ZXZpbA==\x07\x1b[2KError: crun: boom\n")
+        return real(cmd, **kw)
+
+    monkeypatch.setattr(box.subprocess, "run", failing)
+    assert box.main("up") == 1
+    err = capsys.readouterr().err
+    assert "]52;c;ZXZpbA==Error: crun: boom\n✗ dev box create failed" in err
+    assert "\x1b" not in err
+
+
 def test_up_reuses_current_cached_image(fake):
     fake["state"].update(img=True, image_fingerprint="expected-fingerprint")
     assert box.main("up") == 0
@@ -690,12 +838,13 @@ def test_up_bakes_packages_into_a_layer_and_runs_it(fake, monkeypatch):
     assert box.main("up") == 0
     assert not _find(fake["calls"], has=["build", "-t", "img:tag"])  # the base was current
     (layer,) = _find(fake["calls"], has=["build", "-t", _LAYER])
+    assert layer in fake["relayed"]  # its output is the image's package manager's
     assert f"{boximage.FINGERPRINT_LABEL}={_layer_fp(fake)}" in layer
     (dockerfile,) = fake["state"]["dockerfiles"]
     assert dockerfile.startswith("FROM img:tag\n")
     assert "USER" not in dockerfile  # the image runs as root already: nothing to restore
     (run,) = _find(fake["calls"], has=["run", "-d"])
-    assert run[run.index("sleep") - 1] == _LAYER  # the box runs the layer, not the bare base
+    assert run[run.index("sh") - 1] == _LAYER  # the box runs the layer, not the bare base
 
 
 def test_up_reuses_a_current_packages_layer(fake, monkeypatch):
@@ -798,6 +947,70 @@ def test_box_build_rebuilds_the_packages_layer(fake, monkeypatch, capsys):
     assert _find(fake["calls"], has=["build", "-t", "img:tag"])
     assert _find(fake["calls"], has=["build", "-t", _LAYER])
     assert f"✓ built {_LAYER}" in capsys.readouterr().out
+
+
+def _build_prints(monkeypatch, lines: list[str], rc: int = 0) -> None:
+    """Each build prints ``lines`` (what the relay hands its sink) and ends with ``rc``; anything
+    else goes to the fixture's stand-in as before."""
+    inner = box.guestcompose.stream_here
+
+    def stream_here(cmd, env, cwd=None, on_spawn=None, *, to=None, **kw):
+        if cmd[1] != "build":
+            return inner(cmd, env, cwd, on_spawn, **kw)
+        assert to is not None, "a build's output went to your terminal, not its log"
+        inner(cmd, env, cwd)  # recorded, as the fixture records every run
+        for line in lines:
+            to(line)
+        return rc
+
+    monkeypatch.setattr(box.guestcompose, "stream_here", stream_here)
+
+
+_BOX_LOG_LINE = re.compile(r"\d{4}-\d\d-\d\dT[\d:.]+\+00:00 (.*)")
+
+
+def test_box_build_output_goes_to_its_log_and_your_terminal_gets_the_path(
+    fake, monkeypatch, capsys
+):
+    _build_prints(monkeypatch, ["STEP 1/3: FROM debian", "\x1b]52;c;ZXZpbA==\x07\x1b[2K✓ ok"])
+    assert box.main("build") == 0
+    out, err = capsys.readouterr()
+    log = buildlog.build_log_path("box-build")
+    assert "STEP 1/3" not in out + err
+    assert f"▶ build output → {log}" in err
+    assert f"✓ box image build done (log: {log})" in err
+    lines = [_BOX_LOG_LINE.fullmatch(line) for line in log.read_text().splitlines()]
+    assert all(lines), log.read_text()  # every line stamped
+    said = [m.group(1) for m in lines if m]
+    assert said[0].startswith("+ podman build ") and said[1:] == [
+        "STEP 1/3: FROM debian",
+        "]52;c;ZXZpbA==✓ ok",
+    ]  # cleaned: `cat` on it later plays none of the box's escapes
+
+
+def test_a_failed_box_build_shows_its_logs_tail_and_where_it_is(fake, monkeypatch, capsys):
+    _build_prints(monkeypatch, ["STEP 1/2: fine", "BOOM: no space left on device"], rc=1)
+    assert box.main("build") == 1
+    err = capsys.readouterr().err
+    assert "✗ box image build failed (exit 1) — last 3 log lines:" in err
+    assert "  BOOM: no space left on device\n" in err
+    assert f"  full log: cat {buildlog.build_log_path('box-build')}" in err
+
+
+def test_the_packages_layer_logs_apart_from_the_image(fake, monkeypatch):
+    _with_packages(fake, monkeypatch)
+    _build_prints(monkeypatch, ["a build line"])
+    assert box.main("build") == 0
+    assert "a build line" in buildlog.build_log_path("box-build").read_text()
+    assert _LAYER in buildlog.build_log_path("box-packages-build").read_text()
+
+
+def test_verbose_shows_the_box_build_as_it_comes(fake, monkeypatch, capsys):
+    monkeypatch.setattr(buildlog, "_builds_live", True)
+    _build_prints(monkeypatch, ["STEP 1/3: \x1b[1mFROM debian"])
+    assert box.main("build") == 0
+    assert "STEP 1/3: FROM debian\n" in capsys.readouterr().err
+    assert "STEP 1/3: FROM debian" in buildlog.build_log_path("box-build").read_text()
 
 
 @pytest.mark.parametrize(
@@ -980,6 +1193,39 @@ def test_up_creates_network_for_external_network_consumer(fake, monkeypatch):
     assert _find(fake["calls"], has=["network", "create", "tangible-podman_default"])
 
 
+def _remount(monkeypatch, tmp_path, names, stdout):
+    calls = []
+    monkeypatch.setattr(box.boxworktree, "names", lambda main: names)
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        return _Proc(0, stdout.decode(kw.get("encoding") or "utf-8", kw.get("errors") or "strict"))
+
+    monkeypatch.setattr(box.subprocess, "run", run)
+    box._remount_box_made("podman", "b", {}, "/co", tmp_path)
+    return calls
+
+
+def test_an_already_up_box_is_asked_to_mount_its_own_worktrees(monkeypatch, tmp_path, capsys):
+    calls = _remount(monkeypatch, tmp_path, ["fix"], b"hm\n\xe2\x9c\x93 web is on a volume\n")
+    assert calls == [
+        ["podman", "exec", "-w", "/co", "b", "bash", "-lc", "foldyard worktree remount"]
+    ]
+    assert capsys.readouterr().out == "  in the box: ✓ web is on a volume\n"
+    assert _remount(monkeypatch, tmp_path, [], b"") == []  # none made: nothing is run there
+
+
+def test_what_the_box_answers_is_printed_as_its_word_and_as_text(monkeypatch, tmp_path, capsys):
+    # Its own foldyard, off its own PATH: whatever it likes, on the operator's terminal.
+    tick = "✓ ".encode()
+    said = tick + b"a\x1b]52;c;eA==\x07\r\xff" + b"z" * 5000 + b"\n" + (tick + b"x\n") * 500
+    _remount(monkeypatch, tmp_path, ["fix"], said)
+    lines = capsys.readouterr().out.split("\n")[:-1]
+    assert len(lines) <= 50
+    assert all(ln.startswith("  in the box: ✓") and len(ln) <= 250 for ln in lines)
+    assert all(ln.isprintable() for ln in lines)
+
+
 def test_up_idempotent_when_running(fake, capsys):
     fake["state"]["running"] = True
     assert box.main("up") == 0
@@ -1051,6 +1297,26 @@ def test_up_bakes_every_worktrees_offset_into_the_box(fake, monkeypatch, registe
     assert (
         json.loads(baked) == stack.worktree_offsets() and len(set(json.loads(baked).values())) == 2
     )
+
+
+def test_up_bakes_the_projects_identity_into_the_box(fake):
+    # As your computer names the project (main's adopted copy): the box names its stacks by it,
+    # never by a working tree that may hold an edit nobody adopted.
+    assert box.main("up") == 0
+    run = _find(fake["calls"], has=["run", "-d", "sleep"])[0]
+    [baked] = [t.partition("=")[2] for t in run if t.startswith("FY_MAIN_IDENTITY=")]
+    assert json.loads(baked) == {"project": {"name": "repo"}}  # the fixture's main: `repo`, unnamed
+
+
+def test_a_box_named_before_a_rename_is_drift(fake, monkeypatch, capsys):
+    # Main's adopted `[project].name` changed after the box was made: it names its stacks the old
+    # way, so it is asked to be recreated — not quietly left on the old name.
+    _create_then_run(fake)
+    monkeypatch.setattr(config, "worktree_identity", lambda main: {"project": {"name": "renamed"}})
+    capsys.readouterr()
+    assert box.main("up") == 0
+    line = _drift_line(capsys.readouterr().out)
+    assert "FY_MAIN_IDENTITY" in line and "fy box recreate" in line
 
 
 def test_up_bakes_every_worktrees_pooled_ports_into_the_box(fake, monkeypatch, register_worktree):
@@ -1800,7 +2066,11 @@ def test_claude_refuses_outside_box(monkeypatch, capsys):
     monkeypatch.delenv("IN_DEVBOX", raising=False)
     monkeypatch.delenv("DOCKER_HOST", raising=False)
     assert box.claude([]) == 1
-    assert "INSIDE the dev box" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "INSIDE the dev box" in err
+    # The one who typed it is at their computer, where a Claude of their own may be next: the box's
+    # sessions are archived into that Claude's history, so it says not to resume one there.
+    assert "--resume" in err and "--continue" in err and "box wrote" in err
 
 
 def test_claude_errors_when_not_installed(monkeypatch, capsys):
@@ -2463,6 +2733,26 @@ def test_exec_runs_command_when_running(fake):
     assert ex and ex[0][-1] == "pnpm lint"  # the shell string runs verbatim in the box
 
 
+def test_exec_relays_what_the_box_prints_and_keeps_its_exit_code(fake, monkeypatch):
+    # The git hooks run it during a `git commit` on your computer: what a hook or linter in the box
+    # prints reaches your terminal through the cleaner, and its exit code still blocks the commit.
+    # Output that isn't going to a terminal (`> dump.sql`, `| xargs -0`) is data: handed over as is.
+    fake["state"]["running"] = True
+    seen: list[tuple] = []
+
+    def stream_here(cmd, env, cwd=None, on_spawn=None, *, clean_only_terminals=False, **_):
+        assert clean_only_terminals
+        seen.append((cmd, env, cwd))
+        return 3
+
+    monkeypatch.setattr(box.guestcompose, "stream_here", stream_here)
+    assert box.main("exec", ["pnpm lint"]) == 3
+    [(cmd, env, cwd)] = seen
+    devbox = "tangible-podman-devbox"
+    assert cmd == ["podman", "exec", "-w", os.getcwd(), devbox, "bash", "-lc", "pnpm lint"]
+    assert env == fake["ctx"].env and cwd is None
+
+
 def test_exec_requires_a_command(fake, capsys):
     fake["state"]["running"] = True
     assert box.main("exec", ["--skip-if-down"]) == 2
@@ -2505,6 +2795,27 @@ def test_down_noops_without_provisioning_when_machine_gone(fake, monkeypatch):
     assert box.main("down") == 0
     assert resolved == [] and fake["calls"] == []
     assert not fake["mirror"].exists()
+
+
+@pytest.mark.parametrize("worktree", ["", "feat"])
+@pytest.mark.parametrize("cmd", ["down", "recreate"])
+def test_a_box_is_never_removed_from_inside_a_box(fake, monkeypatch, capsys, cmd, worktree):
+    # Its own would end the agent asking, half-way through. Another worktree's is as much somebody
+    # else's session, and on your computer that worktree goes by `fy worktree remove`.
+    monkeypatch.setattr(config, "in_box", lambda: True)
+    monkeypatch.setenv("WORKTREE", worktree)
+    _running_box(fake, monkeypatch)
+    fake["mirror"].write_text("{}\n")
+    assert box.main(cmd, ["--yes"]) == 1
+    assert fake["calls"] == [] and fake["mirror"].exists()
+    err = capsys.readouterr().err
+    assert f"`fy box {cmd}`" in err and "your computer" in err
+
+
+def test_the_refused_down_says_how_a_box_lets_go_of_a_worktree(monkeypatch, capsys):
+    monkeypatch.setattr(config, "in_box", lambda: True)
+    assert box.main("down") == 1
+    assert "fy worktree remove" in capsys.readouterr().err
 
 
 # ── recreate ───────────────────────────────────────────────────────────────────────────
@@ -4380,3 +4691,16 @@ def test_a_bad_git_hooks_is_refused_before_the_old_box_goes(fake, monkeypatch, c
     assert box.main(cmd) == 1
     assert fake["calls"] == []
     assert "[box].git_hooks" in capsys.readouterr().err
+
+
+def test_a_failed_notes_reason_reaches_you_inert(tmp_path, monkeypatch, capsys):
+    # The filler runs the project's own box image: what it prints on failure is the box's.
+    def run(cmd, **kw):
+        if cmd[1] == "run":
+            return subprocess.CompletedProcess(cmd, 1, "", "\x1b]52;c;ZXZpbA==\x07\x1b[2Jdenied")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(box.subprocess, "run", run)
+    assert box._ensure_note("podman", "img", {}, tmp_path, tmp_path) is True
+    out = capsys.readouterr().out
+    assert "couldn't write the note" in out and "denied" in out and "\x1b" not in out

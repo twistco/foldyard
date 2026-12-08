@@ -289,10 +289,23 @@ def dummy_box_args(taxonomy: dict, kind: str) -> list[str]:
 # the files the agents themselves write it to. Read in the box, of the box's own files.
 
 
-def no_keyless_block(table: str) -> str:
+def no_keyless_here(table: str) -> str:
+    """:func:`no_keyless_block` for the checkout this process is in. Whether it holds a
+    ``foldyard.local.toml`` only chooses the hint, so a plain look at the path is enough."""
+    from . import config
+
+    local = config.repo_root() / "foldyard.local.toml"
+    return no_keyless_block(table, config.active_worktree(), has_local=os.path.lexists(local))
+
+
+def no_keyless_block(table: str, worktree: str = "", *, has_local: bool = False) -> str:
     """The refusal for a declared ``[claude]``/``[codex]``/``[copilot]`` with no ``keyless``: why,
     and the one line that fixes it, in the personal file — which credential you pay for is yours,
-    and a ``keyless`` in the shared file prompts every colleague for one they may not have."""
+    and a ``keyless`` in the shared file prompts every colleague for one they may not have. In a
+    ``worktree``, main's file usually says it already and the worktree's copy is what's missing,
+    so it also says how to bring that along — unless it ``has_local`` a file of its own, which
+    ``fy worktree init`` keeps: then the edit above is the fix. The name is printed inert: a box
+    can make one."""
     kinds = {
         "claude": (
             ('"oauth"', "a token from `claude setup-token` on your computer"),
@@ -308,13 +321,23 @@ def no_keyless_block(table: str) -> str:
         ),
     }[table]
     choices = "".join(f"\n      keyless = {k:<11}# {why}" for k, why in kinds)
-    return (
+    text = (
         f"✗ [{table}] has no `keyless`: foldyard no longer supports logging in inside the box,\n"
         "    where the login is a real credential every box of the project can read (ADR-0008).\n"
         "    Choose how your computer supplies it, in foldyard.local.toml (personal, gitignored):\n"
         f"      [{table}]{choices}\n"
         "    (one of them), then retry; you'll be asked to adopt the change."
     )
+    if worktree and not has_local:
+        from .term import printable  # lazy: this module stays stdlib-only at import
+
+        name = printable(shlex.quote(worktree))
+        text += (
+            "\n    This worktree has no foldyard.local.toml: if main's says it already,"
+            "\n    `fy worktree init "
+            f"{name}` on your computer copies main's adopted one."
+        )
+    return text
 
 
 def claude_stored_login(config_dir: Path, state: Path | None = None) -> list[str]:
@@ -570,10 +593,12 @@ def secret_entry(value: str, secret) -> tuple[str | None, str]:
     bare ``key.pem`` would be whatever the box put there. ``~/…`` and absolute paths are the
     operator's own choice; a terminal's quoting or backslash-escaping of a dragged-in path is
     undone first."""
+    from .term import printable
+
     stored = secret_ok(value, secret.pattern, secret.b64)
     if stored is not None:
         return stored, ""
-    shape = "doesn't look like " + secret.label
+    shape = "doesn't look like " + printable(secret.label)  # a box can choose it (`ensure_secret`)
     if not secret.b64:
         return None, f"that {shape}"
     path = _entry_path(value)
@@ -653,12 +678,18 @@ def ensure_secret(
     ``secret.how`` is echoed as the "where do I get this?" line and is **never executed** — the
     human runs it themselves and pastes the result. See :class:`~foldyard.plugins.Secret`.
 
-    Pure but for the injected ``prompt``/``echo``, like :func:`ensure_cred`."""
+    Pure but for the injected ``prompt``/``echo``, like :func:`ensure_cred`. ``label`` and ``how``
+    are shown as text (:func:`foldyard.term.printable`): either can carry what a box wrote — a
+    ``[[secret]]`` row's words, an ``[[inject]]`` row's switch and host — and this is the prompt a
+    credential is pasted into."""
+    from .term import printable
+
     if host_env_has(host_env, secret.var):
         return "present"
+    label, how = printable(secret.label), printable(secret.how)
     if not interactive:
         echo(
-            f"⚠ {secret.label} isn't in {host_env} (${secret.var}) — the mode that needs it "
+            f"⚠ {label} isn't in {host_env} (${secret.var}) — the mode that needs it "
             f"can't mint until it's set. Run `fy mode …` or `fy box up` on your computer with a "
             "TTY to be prompted."
         )
@@ -666,11 +697,11 @@ def ensure_secret(
     where = "stored on your computer at 0600, never in the box or the repo"
     if secret.b64:
         # The file's path first: foldyard encodes it, so the key never shows on a screen.
-        echo(f"▶ {secret.label}: give its file's full path, or paste it as base64 ({where}).")
+        echo(f"▶ {label}: give its file's full path, or paste it as base64 ({where}).")
     else:
-        echo(f"▶ {secret.label}: paste it ({where}).")
-    if secret.how:
-        echo(f"  (get it with: {secret.how})")
+        echo(f"▶ {label}: paste it ({where}).")
+    if how:
+        echo(f"  (get it with: {how})")
     if secret.b64:
         echo("  (drag the file onto this window, then press Enter — nothing shows as you do)")
     value = prompt("  value (hidden): ").strip()
@@ -686,7 +717,7 @@ def ensure_secret(
         return "mismatch"
     append_host_env(host_env, secret.var, to_store)
     echo(
-        f"✓ {note + ', ' if note else ''}stored {secret.label} in {host_env} (0600). The token "
+        f"✓ {note + ', ' if note else ''}stored {label} in {host_env} (0600). The token "
         "service on your computer reads it when it mints."
     )
     return "stored"
@@ -766,12 +797,26 @@ def ensure_cred(
 # ── the worktree's keyless posture, seeded from main ───────────────────────────────────────────
 
 
-def seed_posture(wt_cfg: Config) -> dict[str, str]:
+def _keyless_axes(config) -> tuple[tuple[str, str], ...]:
+    """Each agent axis with its ``keyless`` kind in the bound config (``""`` when it has none)."""
+    return (
+        ("claude", config.claude_keyless()),
+        ("codex", config.codex_keyless()),
+        ("copilot", config.copilot_keyless()),
+    )
+
+
+def seed_posture(wt_cfg: Config, before: Config | None = None) -> dict[str, str]:
     """Mirror the main checkout's KEYLESS AI-assistant posture (the ``claude``/``codex``/``copilot``
     axes) into a worktree's posture file, so its keyless box comes up injectable. Called by
-    :func:`foldyard.configpin.adopt` at the worktree's FIRST adoption — wherever that happens
+    :func:`foldyard.configpin.adopt` at every adoption of a worktree — wherever that happens
     (``fy worktree add``, the launch gate, ``fy config adopt``, the TUI) — with ``wt_cfg`` being
-    what was just adopted. Returns the axes it set (``{}`` for none).
+    what was just adopted and ``before`` what it replaces (``None`` at the FIRST adoption). Only
+    the axes this adoption first gives a ``keyless`` are considered: all of them at a first
+    adoption, and later the one a newly copied ``foldyard.local.toml`` brings — a worktree adopted
+    before it had main's personal file would otherwise keep ``claude`` off for good. An adoption
+    that changes something else never seeds: main turning an axis on afterwards is not this
+    worktree's choice. Returns the axes it set (``{}`` for none).
 
     Why this is needed: posture is per-worktree and a fresh worktree has no ``dev-mode.json``, so
     every axis reads its rung-0 default (off). With ``claude``/``codex``/``copilot`` off, the
@@ -804,13 +849,12 @@ def seed_posture(wt_cfg: Config) -> dict[str, str]:
     if not name:
         return {}
     try:
+        had: set[str] = set()
+        if before is not None:
+            with config.using(before):
+                had = {axis for axis, on in _keyless_axes(config) if on}
         with config.using(wt_cfg):
-            configured = (
-                ("claude", config.claude_keyless()),
-                ("codex", config.codex_keyless()),
-                ("copilot", config.copilot_keyless()),
-            )
-            keyless_axes = [axis for axis, on in configured if on]
+            keyless_axes = [axis for axis, on in _keyless_axes(config) if on and axis not in had]
             if not keyless_axes:
                 return {}
             try:

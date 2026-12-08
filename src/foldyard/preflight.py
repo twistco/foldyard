@@ -57,7 +57,7 @@ def agent_issues() -> list[str]:
         ("copilot", config.copilot_enabled(), config.copilot_keyless()),
     ):
         if enabled and not kind:
-            out.append(keyless.no_keyless_block(table))
+            out.append(keyless.no_keyless_here(table))
     return out
 
 

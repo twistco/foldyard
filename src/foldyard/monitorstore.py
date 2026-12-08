@@ -21,9 +21,10 @@ in the box, so the box mustn't be able to shorten it (nor fill your computer's d
 **The catalogue** (``logs/monitor-index.sqlite``, derived data: deleted, it is rebuilt from the
 segments) holds every snapshot and the latest engine claim per container, so a reader joining ANY
 stretch of the store sees the snapshot before it and the one after it wherever they are, and the
-claim naming a container however long ago it was made. The pull writes a record's catalogue entry
-BEFORE the record itself — a crash between the two re-stores the record (the pull's cursor moves
-only after), and an entry seen twice counts once. Every reader first indexes what isn't yet
+claim naming a container however long ago it was made. Each segment's span of a boot's sequence
+numbers is there too: it says which segments hold an event. The pull writes a record's catalogue
+entry BEFORE the record itself — a crash between the two re-stores the record (the pull's cursor
+moves only after), and an entry seen twice counts once. Every reader first indexes what isn't yet
 (:meth:`Catalogue.catch_up`), so an upgrade or a lost catalogue costs one scan, not wrong answers.
 When a segment leaves the store its snapshots go too, except the newest one of each boot: the
 snapshot before the oldest events still kept.
@@ -67,9 +68,11 @@ from . import config
 SEGMENT_BYTES = 32 << 20  # the live segment is sealed past this (uncompressed)
 BUDGET_MB = 8192  # default disk budget for the whole store (per project)
 BUDGET_MIN_MB, BUDGET_MAX_MB = 64, 65536
+PLENTY_FREE = 50 << 30  # on the store's disk: room to hold retention back further (held_back)
 LEGACY = "legacy"  # an older foldyard's live segment (no first line naming it) is "legacy-<inode>"
 _CLAIMS_KEPT = 10_000  # engine claims, newest first (containers ever described)
 _ORPHANS_KEPT = 64  # snapshots kept from segments already gone (the newest per boot)
+JUDGE_SECONDS = 60.0  # a crossing unjudged this long after a snapshot settled it is overdue
 _SCHEMA = 2
 # The marks (:func:`init_mark`) live in tables of their own BESIDE schema 2, never in it: an
 # editable install upgrades the CLI at once and the supervisor only at its restart, and 0.6's
@@ -462,16 +465,13 @@ def append(records: list[dict]) -> None:
     live = segs[-1] if segs and segs[-1].live else None
     cat = Catalogue.open_or_none()
     try:
+        # Indexed BEFORE it is sealed — an older foldyard's live file was never: its rows then move
+        # with it to its new id, and no reader's catalogue is left without the segment a hook's
+        # cursor is in (cabash, 2026-10-22), nor does retention take its snapshots with it unseen.
+        # In order, and nothing past what can't be: a later fact classified, or a crossing judged,
+        # without the ones before it would be wrong, and stands.
+        behind = not _caught_up(cat, segs, live)
         if live is not None and (live.id.startswith(LEGACY) or raw_size(live) > SEGMENT_BYTES):
-            if cat is not None:
-                try:
-                    # indexed BEFORE it is sealed — an older foldyard's live file was never: its
-                    # rows then move with it to its new id, and no reader's catalogue is left
-                    # without the segment a hook's cursor is in (cabash, 2026-10-22), nor does
-                    # retention take its snapshots with it unseen
-                    cat.catch_up([live])
-                except sqlite3.Error:
-                    pass
             _seal(live, segs, cat)
             live = None
         lines: list[bytes] = []
@@ -482,13 +482,12 @@ def append(records: list[dict]) -> None:
         else:
             sid, size = live.id, raw_size(live)
         lines += [_dump(r) for r in records]
-        if cat is not None:
+        if cat is not None and not behind:
             try:
-                if live is not None:
-                    cat.catch_up([live])  # anything a crash left unindexed, before it moves on
                 cat.add(sid, records, indexed=size + sum(map(len, lines)), exact=True)
-            except sqlite3.Error:
-                pass
+                _index_error().unlink(missing_ok=True)
+            except Exception as e:  # whatever it was: the pull would stop at these records for good
+                _index_failed(e)
         with live_path().open("ab") as f:
             f.write(b"".join(lines))
         if cat is not None:
@@ -497,10 +496,59 @@ def append(records: list[dict]) -> None:
             except Exception:
                 pass  # never stops the store: the next reader judges it (Catalogue.catch_up)
         _compress_sealed()
-        _prune(budget(), cat)
+        limit = budget()
+        going = _over(limit)
+        now = max((float(r.get("recv") or 0.0) for r in records), default=0.0) or time.time()
+        if not _copied_out(cat, now, going):
+            going = _over(limit + held_back(limit))  # the next append tries again
+        _remove(going, cat)
     finally:
         if cat is not None:
             cat.close()
+
+
+def _index_error() -> Path:
+    return store_dir() / "monitor-index.error"
+
+
+_LOCKED = (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
+def _caught_up(cat: Catalogue | None, segs: list[Segment], live: Segment | None) -> bool:
+    """Index what of the store isn't yet, oldest first: the live segment (a crash may have left
+    some of it) — and, while the last append left records unindexed, every segment that has some."""
+    try:
+        if cat is None:
+            _index_failed(None)
+            return False
+        owed = cat.unindexed(segs) if _index_error().exists() else set()
+        cat.catch_up([s for s in segs if s is live or s.id in owed])
+        return True
+    except Exception as e:
+        _index_failed(e)
+        return False
+
+
+def _index_failed(error: Exception | None) -> None:
+    """Note that records were left unindexed, for the next append to go back to them — and why, but
+    for a catalogue that is merely locked or can't be opened, which it mostly makes up for."""
+    locked = error is None or getattr(error, "sqlite_errorcode", 0) & 0xFF in _LOCKED
+    why = "" if locked else f"{type(error).__name__}: {error}"[:300]
+    try:
+        if why or not _index_error().exists():
+            _index_error().write_text(why)
+    except OSError:
+        pass
+
+
+def index_note() -> str:
+    """Why the catalogue is falling behind the store, "" when it isn't: until it catches up, what
+    it doesn't hold can't be joined or judged."""
+    try:
+        why = _index_error().read_text()
+    except OSError:
+        return ""
+    return f"records can't be indexed ({why})" if why else ""
 
 
 def _seal(live: Segment, segs: list[Segment], cat: Catalogue | None) -> None:
@@ -533,21 +581,64 @@ def _compress_sealed() -> None:
             tmp.unlink(missing_ok=True)
 
 
-def _prune(limit: int, cat: Catalogue | None) -> None:
-    """Remove the oldest sealed segments until the store fits ``limit`` bytes on disk. Never the
-    live segment."""
+def _copied_out(cat: Catalogue | None, now: float, going: list[Segment]) -> bool:
+    """Before retention removes ``going``: what is around a crossing in it is copied out
+    (:mod:`foldyard.monitorevidence`). ``False`` when that failed, or can't be known to have been
+    done: the catalogue, which says where the crossings are, couldn't be opened."""
+    from . import monitorevidence  # reads this store: it imports this module
+
+    try:
+        if not monitorevidence.cap():
+            return True
+        if cat is not None:
+            # stored while it couldn't be opened, or indexed by a foldyard before crossings were
+            # kept: one may be in it
+            if cat.unindexed(going) or cat.unread(going):
+                cat.catch_up()
+                cat.judge()
+            monitorevidence.keep(cat, now, frozenset(s.id for s in going))
+            return True
+        if going:
+            monitorevidence.unable("the monitor's catalogue can't be opened")
+    except Exception as e:  # never stops the store: the next append tries again
+        try:
+            monitorevidence.unable(f"{type(e).__name__}: {e}"[:300])  # …and doctor says so
+        except Exception:
+            pass
+    return False
+
+
+def held_back(limit: int) -> int:
+    """How far past its budget the store may go while a crossing can't be copied out of what would
+    be removed: a tenth of it (of what is free on the disk, when that is less), and further where
+    there is room — as far as leaves :data:`PLENTY_FREE`, up to as much again."""
+    try:
+        free = shutil.disk_usage(store_dir()).free
+    except OSError:
+        return limit // 10
+    return max(min(limit, free - PLENTY_FREE), min(limit, free) // 10)
+
+
+def _over(limit: int) -> list[Segment]:
+    """The oldest sealed segments, as many as must go for the store to fit ``limit`` bytes on disk.
+    Never the live segment."""
     segs = segments()
     total = sum(disk_size(s) for s in segs)
-    gone = []
+    going = []
     for seg in segs:
         if total <= limit or seg.live:
             break
         total -= disk_size(seg)
+        going.append(seg)
+    return going
+
+
+def _remove(going: list[Segment], cat: Catalogue | None) -> None:
+    for seg in going:
         seg.path.unlink(missing_ok=True)
-        gone.append(seg.id)
-    if gone and cat is not None:
+    if going and cat is not None:
         try:
-            cat.drop(gone)
+            cat.drop([seg.id for seg in going])
         except sqlite3.Error:
             pass
 
@@ -579,15 +670,18 @@ def init_mark(rec: dict) -> dict | None:
     proc, parent = body.get("process") or {}, body.get("parent") or {}
     if proc.get("in_init_tree") is not True:
         return None
-    inode = ((proc.get("ns") or {}).get("mnt") or {}).get("inum")
-    outside = ((parent.get("ns") or {}).get("mnt") or {}).get("inum")
+    inode, outside = ns_of(proc, "mnt").get("inum"), ns_of(parent, "mnt").get("inum")
     if not inode or not outside or outside == inode:
         return None
     return {"inode": str(inode), "what": what[kind], "start": str(proc.get("start_time") or "")}
 
 
-def _ns(obj: dict, kind: str) -> dict:
-    got = (obj.get("ns") or {}).get(kind)
+def ns_of(obj: dict, kind: str) -> dict:
+    """The ``kind`` namespace of an event's process or parent — ``{}`` for any shape that isn't
+    one: a record the readers can't make sense of is one they know nothing about, never an error
+    that stops them at it."""
+    got = obj.get("ns")
+    got = got.get(kind) if isinstance(got, dict) else None
     return got if isinstance(got, dict) else {}
 
 
@@ -621,7 +715,7 @@ def ns_fact(rec: dict) -> dict | None:
     if kind is None or not isinstance(e[kind], dict):
         return None
     proc, parent = e[kind].get("process") or {}, e[kind].get("parent") or {}
-    mnt, pmnt = _ns(proc, "mnt"), _ns(parent, "mnt")
+    mnt, pmnt = ns_of(proc, "mnt"), ns_of(parent, "mnt")
     inode, outside = mnt.get("inum"), pmnt.get("inum")
     if not inode or not outside or outside == inode:
         return None
@@ -633,12 +727,12 @@ def ns_fact(rec: dict) -> dict | None:
     mark = init_mark(rec)
     if mark is not None:
         by = posixpath.basename(str(parent.get("binary") or ""))
-        pidns = str(_ns(proc, "pid").get("inum") or "")
+        pidns = str(ns_of(proc, "pid").get("inum") or "")
         return {**fact, "what": mark["what"], "by": by, "pidns": pidns}
     if (
         pmnt.get("is_host") is True
         and mnt.get("is_host") is not True
-        and (_ns(proc, "user").get("is_host") is not True)
+        and (ns_of(proc, "user").get("is_host") is not True)
     ):
         return {**fact, "what": "entry", "by": "", "pidns": ""}
     if pmnt.get("is_host") is not True and mnt.get("is_host") is not True:
@@ -819,16 +913,16 @@ def cross_candidate(rec: dict) -> dict | None:
     if kind is None or not isinstance(e[kind], dict):
         return None
     proc, parent = e[kind].get("process") or {}, e[kind].get("parent") or {}
-    mnt, pmnt = _ns(proc, "mnt"), _ns(parent, "mnt")
+    mnt, pmnt = ns_of(proc, "mnt"), ns_of(parent, "mnt")
     inode, outside = mnt.get("inum"), pmnt.get("inum")
     if not inode or not outside or outside == inode:
         return None
-    if pmnt.get("is_host") is True or _ns(parent, "user").get("is_host") is True:
+    if pmnt.get("is_host") is True or ns_of(parent, "user").get("is_host") is True:
         return None
     slim = {"k": "ev", "boot": rec["boot"], "seq": rec["seq"],
             "e": {kind: {"process": _slim(proc), "parent": _slim(parent)},
                   "time": str(e.get("time") or "")}}  # fmt: skip
-    host = mnt.get("is_host") is True or _ns(proc, "user").get("is_host") is True
+    host = mnt.get("is_host") is True or ns_of(proc, "user").get("is_host") is True
     return {"inode": str(inode), "host": host, "rec": slim}
 
 
@@ -1083,7 +1177,8 @@ class Catalogue:
         until a snapshot after it is stored, a later record can still change what it is; from then
         on nothing can (records arrive in sequence), so the verdict is kept and never judged again —
         the same for every reader, and for a re-read. The pull judges right after each append,
-        before retention runs."""
+        before retention runs. One the join fails on is left as it is, and the rest judged: the
+        first such failure is raised at the end."""
         from . import monitorlog  # the join; monitorlog imports this module
 
         c = self.conn
@@ -1091,14 +1186,23 @@ class Catalogue:
             "SELECT boot, seq, rec FROM crossing WHERE verdict IS NULL AND EXISTS (SELECT 1 FROM "
             "snap WHERE snap.boot = crossing.boot AND snap.seq > crossing.seq) ORDER BY boot, seq"
         ).fetchall()
+        failed: Exception | None = None
         for boot, seq, rec in pending:
-            got = [e for e in monitorlog.join([json.loads(rec)], self, "") if e.seq == seq]
+            try:
+                got = [e for e in monitorlog.join([json.loads(rec)], self, "") if e.seq == seq]
+            except sqlite3.Error:
+                raise  # the catalogue's, not this candidate's: each would wait for it in turn
+            except Exception as e:
+                failed = failed or e  # this one's: the others are judged
+                continue
             crossed = bool(got) and got[0].crossed
             c.execute(
                 "UPDATE crossing SET verdict = ?, container = ?, rec = '' WHERE boot = ? AND "
                 "seq = ? AND verdict IS NULL",
                 (int(crossed), got[0].container if crossed else "", boot, seq),
             )
+        if failed is not None:
+            raise failed
 
     def crossings(self, boot: str) -> list[tuple[int, str, str]]:
         """``boot``'s judged crossings, ``(seq, time, container)``, oldest first: every one the
@@ -1132,6 +1236,15 @@ class Catalogue:
         ).fetchone()
         return (int(row[0]), row[1]) if row else None
 
+    def overdue(self, boot: str, now: float) -> tuple[int, str] | None:
+        """:meth:`first_unjudged`, once the snapshot that settled it was stored
+        :data:`JUDGE_SECONDS` ago (your computer's clock): judging keeps failing, not merely
+        failed once — the pull and the hooks judge again every few seconds."""
+        first = self.first_unjudged(boot)
+        snap = self.after(boot, first[0]) if first else None
+        late = snap is not None and now - float(snap.get("recv") or 0.0) >= JUDGE_SECONDS
+        return first if late else None
+
     def sealed(self, sid: str) -> None:
         self.conn.execute("UPDATE seg SET sealed = 1 WHERE id = ?", (sid,))
 
@@ -1156,7 +1269,8 @@ class Catalogue:
 
     def drop(self, gone: list[str]) -> None:
         """Forget segments the store removed — but keep the newest snapshot of each boot among
-        theirs (the one before the oldest events still stored), and of their namespace facts what
+        theirs (the one before the oldest events still stored) and the two around each crossing
+        not yet judged (:meth:`_around_unjudged`), and of their namespace facts what
         a read of the events still stored depends on (:meth:`_retain_facts`: podman enters its own
         namespace at boot, a container's init once — the join must still know whose a namespace
         is, however long ago that was said)."""
@@ -1194,17 +1308,38 @@ class Catalogue:
             "AND boot IS NOT (SELECT boot FROM nsfact ORDER BY rowid DESC LIMIT 1)"
         )
         orphan = "seg NOT IN (SELECT id FROM seg)"
-        c.execute(
-            f"DELETE FROM snap WHERE {orphan} AND seq < (SELECT MAX(o.seq) FROM snap o "
+        around = self._around_unjudged()
+
+        def forget(rows: Iterable[tuple[int]]) -> None:
+            c.executemany(
+                "DELETE FROM snap WHERE rowid = ?", [r for r in rows if r[0] not in around]
+            )
+
+        older = (
+            f"SELECT rowid FROM snap WHERE {orphan} AND seq < (SELECT MAX(o.seq) FROM snap o "
             f"WHERE o.boot = snap.boot AND o.{orphan})"
         )
-        c.execute(
-            f"DELETE FROM snap WHERE {orphan} AND rowid NOT IN "
-            f"(SELECT rowid FROM snap WHERE {orphan} ORDER BY rowid DESC LIMIT ?)",
-            (_ORPHANS_KEPT,),
-        )
+        forget(c.execute(older).fetchall())
+        newest = c.execute(f"SELECT rowid FROM snap WHERE {orphan} ORDER BY rowid DESC").fetchall()
+        forget([r for r in newest if r[0] not in around][_ORPHANS_KEPT:])
         self._retain_facts()
         c.execute("COMMIT")
+
+    def _around_unjudged(self) -> set[int]:
+        """The rows of the snapshots either side of each crossing not yet judged: what names the
+        container it came from. Judged by any later one it would be named after whoever holds the
+        namespace number by then — another container — or after none. Inside :meth:`drop`'s
+        transaction, after the crossings whose boot has gone."""
+        c = self.conn
+        rows: set[int] = set()
+        for boot, seq in c.execute("SELECT boot, seq FROM crossing WHERE verdict IS NULL"):
+            for side in ("seq < ? ORDER BY seq DESC", "seq > ? ORDER BY seq"):
+                row = c.execute(
+                    f"SELECT rowid FROM snap WHERE boot = ? AND {side} LIMIT 1", (boot, seq)
+                ).fetchone()
+                if row:
+                    rows.add(row[0])
+        return rows
 
     def _retain_facts(self) -> None:
         """Of the facts from segments already gone, keep what a read of anything still stored — or
@@ -1212,8 +1347,19 @@ class Catalogue:
         history behind it): per namespace the newest holder, the newest fact, and the newest entry
         or fact that took the number; and every fact after the snapshot kept from before the
         boot's oldest stored record, where a read's window starts (a life's start matters to the
-        join only inside the window). Inside :meth:`drop`'s transaction."""
+        join only inside the window). A crossing not yet judged is read too, though its segment is
+        gone: of the two namespaces it steps between, the same newest facts as of its own seq (a
+        later podman entry, say, must not displace the one that says it stepped out), until it is
+        judged. Inside :meth:`drop`'s transaction."""
         c = self.conn
+        unjudged: dict[tuple[str, str], list[int]] = {}  # (boot, inode) -> the candidates' seqs
+        for boot, seq, rec in c.execute(
+            "SELECT boot, seq, rec FROM crossing WHERE verdict IS NULL "
+            "AND seg NOT IN (SELECT id FROM seg)"
+        ):
+            body = next(v for k, v in json.loads(rec)["e"].items() if k.startswith("process_"))
+            for obj in (body["process"], body["parent"]):
+                unjudged.setdefault((boot, str(ns_of(obj, "mnt").get("inum"))), []).append(int(seq))
         rows: dict[tuple[str, str], list[tuple]] = {}
         for row in c.execute(
             "SELECT boot, inode, seq, kind, taken FROM nsfact "
@@ -1222,7 +1368,7 @@ class Catalogue:
             rows.setdefault((row[0], row[1]), []).append(row[2:])
         windows: dict[str, int] = {}
         drop = []
-        for (boot, _), facts in rows.items():
+        for (boot, inode), facts in rows.items():
             if boot not in windows:
                 (lo,) = c.execute("SELECT MIN(lo) FROM span WHERE boot = ?", (boot,)).fetchone()
                 (snap,) = c.execute(
@@ -1232,15 +1378,17 @@ class Catalogue:
                 windows[boot] = -1 if snap is None else int(snap)
             keep = {seq for seq, *_ in facts if seq > windows[boot]}
 
-            def newest(test, rows=facts) -> tuple | None:
-                return next((r for r in reversed(rows) if test(r)), None)
+            def newest(test, upto: int, rows=facts) -> tuple | None:
+                return next((r for r in reversed(rows) if r[0] <= upto and test(r)), None)
 
-            picks = [
-                newest(lambda r: r[1] in HELD),
-                facts[-1],
-                newest(lambda r: r[1] == "entry" or r[2]),  # (seq, kind, taken)
-            ]
-            keep |= {r[0] for r in picks if r}
+            # as of the newest, and as of each crossing still to be judged
+            for upto in {facts[-1][0], *unjudged.get((boot, inode), ())}:
+                picks = [
+                    newest(lambda r: r[1] in HELD, upto),
+                    newest(lambda r: True, upto),
+                    newest(lambda r: r[1] == "entry" or r[2], upto),  # (seq, kind, taken)
+                ]
+                keep |= {r[0] for r in picks if r}
             drop += [(boot, seq) for seq, *_ in facts if seq not in keep]
         c.executemany("DELETE FROM nsfact WHERE boot = ? AND seq = ?", drop)
 
@@ -1554,6 +1702,18 @@ class Catalogue:
             if indexed < 0 or (not sealed and indexed < raw_size(s)):
                 out.add(s.id)
         return out
+
+    def unread(self, segs: list[Segment]) -> set[str]:
+        """Those of ``segs`` not read for crossings as far as they are indexed (an older foldyard
+        indexed them)."""
+        owed = {
+            sid
+            for (sid,) in self.conn.execute(
+                "SELECT seg.id FROM seg LEFT JOIN crossseg ON crossseg.id = seg.id "
+                "WHERE COALESCE(crossseg.done, 0) < seg.indexed"
+            )
+        }
+        return {s.id for s in segs} & owed
 
     def span(self, boot: str, segs: list[Segment]) -> tuple[int, int] | None:
         """The lowest and highest seq of ``boot`` that ``segs`` hold, as far as this catalogue

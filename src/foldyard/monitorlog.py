@@ -18,9 +18,11 @@ Two halves, deliberately apart:
   event's mount-namespace inode and, separately, kernel snapshots of inode → container; the join
   happens here, at read time, over the stored evidence — so it can be improved and re-run without
   touching the VM. See :func:`attribute` for the rules, including why a namespace number on its
-  own is never trusted across time. Any stretch of the store is joined with the catalogue's
-  snapshots around it (:func:`join`), never just the ones that happen to fall inside the bytes
-  read: two snapshots can be a minute and tens of megabytes apart under load.
+  own is never trusted across time (the kernel hands the next namespace made the lowest free
+  number). Any stretch of the store is joined with the catalogue's snapshots around it
+  (:func:`join`), never just the ones that happen to fall inside the bytes read: two snapshots can
+  be a minute and tens of megabytes apart under load, and a byte window once silently dropped
+  every event between them (2026-10-21). With no catalogue to be had, it is the records alone.
 """
 
 from __future__ import annotations
@@ -279,13 +281,17 @@ def pull_once(
 
 
 def tell_crossing(
-    log: Callable[[str], None], notify: Callable[[str, str], None] | None = None
+    log: Callable[[str], None],
+    notify: Callable[[str, str], None] | None = None,
+    now: Callable[[], float] = time.time,
 ) -> None:
     """Say, once, that something crossed out of a container in the boot the pull is reading: its
     first crossing, as the pull judged it (:meth:`monitorstore.Catalogue.first_crossing`) — a log
     line and a desktop notification. ``fy monitor`` and doctor say it too, but only to someone
     looking, and a crossing should be rare. Told once per crossing (the cursor keeps which), so a
-    supervisor restart doesn't tell it again; a new boot's first crossing is told anew."""
+    supervisor restart doesn't tell it again; a new boot's first crossing is told anew. With none
+    judged, a candidate judging keeps failing on (:meth:`monitorstore.Catalogue.overdue`) is told
+    as one that may have crossed — hooks already count it as one — and again if it is judged to."""
     boot = current_boot()
     cat = monitorstore.Catalogue.open_or_none() if boot and monitorstore.segments() else None
     if cat is None:
@@ -293,10 +299,13 @@ def tell_crossing(
     try:
         first = cat.first_crossing(boot)
         claims = cat.claims() if first else {}
+        overdue = None if first else cat.overdue(boot, now())
     except Exception:
         return  # a busy catalogue: the next pull asks again
     finally:
         cat.close()
+    if overdue is not None:
+        _tell_overdue(boot, overdue, log, notify)
     if first is None:
         return
     seq, when, cid = first
@@ -305,7 +314,7 @@ def tell_crossing(
     if cur.told == key:
         return
     # the id is the kernel's (its scope); the name only the engine's claim, which the box chooses
-    claimed = ((claims.get(cid) or {}).get("name") or "") if cid else ""
+    claimed = printable((claims.get(cid) or {}).get("name") or "") if cid else ""
     name = (
         (f"container {cid[:12]}" + (f" (named {claimed})" if claimed else ""))
         if cid
@@ -326,6 +335,35 @@ def tell_crossing(
     cur.save()
 
 
+def _tell_overdue(
+    boot: str,
+    overdue: tuple[int, str],
+    log: Callable[[str], None],
+    notify: Callable[[str, str], None] | None,
+) -> None:
+    """:func:`tell_crossing` for one that couldn't be judged."""
+    seq, when = overdue
+    cur = Cursor.load()
+    key = f"{boot}:{seq}:unjudged"
+    if cur.told == key:
+        return
+    at = when[11:19] if len(when) >= 19 else "?"
+    log(
+        f"⚠ guest monitor: a process may have crossed out of a container at {at} UTC — "
+        f"{_UNJUDGED}; hooks treat it as one (`fy monitor` shows what it did)"
+    )
+    if notify is not None:
+        notify(
+            f"fy {config.project()}: a process may have crossed out of a container",
+            f"At {at} UTC; {_UNJUDGED}. Hooks treat it as one; `fy monitor` shows what it did.",
+        )
+    cur.told = key
+    cur.save()
+
+
+_UNJUDGED = "it couldn't be judged (the monitor's catalogue keeps failing), so this is unconfirmed"
+
+
 def run(
     log: Callable[[str], None],
     stopping: Callable[[], bool],
@@ -334,7 +372,7 @@ def run(
     """The supervisor's pull loop (a daemon thread): every :data:`PULL_EVERY` seconds while the
     monitor is wanted and the VM runs. Logs a failure once per distinct message, never raises;
     tells a crossing once (:func:`tell_crossing`)."""
-    from . import machine, monitor
+    from . import machine, monitor, monitorevidence
 
     said = ""
     while not stopping():
@@ -345,6 +383,7 @@ def run(
                 pull_once(machine.BACKEND, machine.MACHINE, monitor.relay_key())
                 behind = Cursor.load().behind
                 tell_crossing(log, notify)
+                monitorevidence.tell(log, notify)
         except Exception as e:
             msg = f"guest monitor: pulling events failed: {e}"
         if msg and msg != said:
@@ -419,6 +458,68 @@ class Event:
     crossed: bool = False  # additive: see the class doc
 
 
+# `observe-files`' hooks on changes that aren't writes: what each is called in ``detail``.
+_FILE_CHANGES = {
+    "security_path_unlink": "unlink",
+    "security_path_chmod": "chmod",
+    "security_path_truncate": "truncate",
+    "security_file_truncate": "truncate",
+    "security_path_rename": "rename",
+    "security_path_link": "link",
+    "security_path_chroot": "chroot",
+}
+
+
+def _file_change(fn: str, body: dict) -> str:
+    """``<operation> <path>``, the path being the name that changed: for a rename or a link, the
+    new one, with the other in brackets. A name that reads differently in its own filesystem (it is
+    in a mount, or its process changed its root) is followed by that too: the two disagreeing is
+    what tells a volume's file, or a chroot's, from the container's own."""
+    paths = [
+        (a.get("path_arg") or a.get("file_arg") or a.get("dentry_arg") or {}).get("path", "?")
+        for a in body.get("args") or []
+    ]
+    what, inner = _FILE_CHANGES[fn], ""
+    if fn == "security_path_unlink" and len(paths) == 2:
+        directory, inner = paths
+        what += f" {(path := _in(directory, inner))}"
+    elif fn == "security_path_rename" and len(paths) == 4:
+        from_dir, old, directory, inner = paths
+        what += f" {(path := _in(directory, inner))} (from {_in(from_dir, old)})"
+    elif fn == "security_path_link" and len(paths) == 3:
+        old, directory, inner = paths
+        what += f" {(path := _in(directory, inner))} (to {_beside(old, directory, inner)})"
+    else:
+        return f"{what} {paths[-1] if paths else '?'}" + _refusal(body)
+    if path != inner:
+        what += f" [{inner} in its filesystem]"
+    return what + _refusal(body)
+
+
+def _in(directory: str, name: str) -> str:
+    """A name's path as its process sees it: in ``directory``, whatever its own filesystem says."""
+    return f"{directory.rstrip('/')}/{name.rsplit('/', 1)[-1]}"
+
+
+def _beside(old: str, directory: str, new: str) -> str:
+    """A link's old name, which is on the new one's mount: what its filesystem calls it, with the
+    mount placed by the new name's directory, known both ways."""
+    seen = directory.rstrip("/").split("/")
+    inner = new.split("/")[:-1]
+    while len(seen) > 1 and len(inner) > 1 and seen[-1] == inner[-1]:
+        seen.pop()
+        inner.pop()
+    if old.split("/")[: len(inner)] != inner:
+        return f"{old} in its filesystem"
+    return "/".join([*seen, *old.split("/")[len(inner) :]])
+
+
+def _refusal(body: dict) -> str:
+    """How a refused access ends, as the kernel said it; ``""`` when it was let through."""
+    ret = (body.get("return") or {}).get("int_arg")
+    return "" if ret in (0, None) else f" → {ret}"
+
+
 def _kind(body: dict, kind: str) -> tuple[str, str]:
     if kind == "process_exec":
         return "exec", ""
@@ -427,6 +528,8 @@ def _kind(body: dict, kind: str) -> tuple[str, str]:
     if kind == "process_kprobe":
         fn = body.get("function_name", "")
         arg = (body.get("args") or [{}])[0]
+        if fn in _FILE_CHANGES:
+            return "file", _file_change(fn, body)
         if fn == "tcp_connect":
             s = arg.get("sock_arg", {})
             return "connect", f"{s.get('daddr', '?')}:{s.get('dport', '?')}"
@@ -434,11 +537,7 @@ def _kind(body: dict, kind: str) -> tuple[str, str]:
             args = body.get("args") or []
             mask = args[1].get("int_arg") if len(args) > 1 else None
             what = {2: "write", 4: "read"}.get(mask or 0, f"mask {mask}")
-            ret = (body.get("return") or {}).get("int_arg")
-            outcome = (
-                "" if ret in (0, None) else f" → {ret}"
-            )  # a refused access, as the kernel said
-            return "file", f"{what} {arg['file_arg'].get('path', '?')}{outcome}"
+            return "file", f"{what} {arg['file_arg'].get('path', '?')}{_refusal(body)}"
         return "other", fn
     return "other", kind
 
@@ -615,11 +714,11 @@ def _taken(snap: dict) -> int | None:
 
 
 def _is_host(obj: dict, kind: str) -> bool:
-    return ((obj.get("ns") or {}).get(kind) or {}).get("is_host") is True
+    return monitorstore.ns_of(obj, kind).get("is_host") is True
 
 
 def _mnt(obj: dict) -> str:
-    return str(((obj.get("ns") or {}).get("mnt") or {}).get("inum") or "")
+    return str(monitorstore.ns_of(obj, "mnt").get("inum") or "")
 
 
 def _one(
@@ -668,7 +767,7 @@ def _one(
     if ids and len(ids) == 1:
         if known.podman(inode, seq):
             return "ambiguous", "", False  # a container's scope in podman's namespace
-        pidns = str(((proc.get("ns") or {}).get("pid") or {}).get("inum") or "")
+        pidns = str(monitorstore.ns_of(proc, "pid").get("inum") or "")
         window = (lo, hi)
         started = _ns(proc.get("start_time"))
         if _lifetime(
@@ -772,7 +871,7 @@ def attribute(records: Iterable[dict], prefix: str) -> list[Event]:
                     parent_args=parent.get("arguments") or "",
                     exec_id=proc.get("exec_id") or "",
                     parent_exec_id=proc.get("parent_exec_id") or parent.get("exec_id") or "",
-                    mnt=int(inode) if inode.isdigit() else None,
+                    mnt=int(inode) if inode.isdecimal() else None,
                     crossed=crossed,
                 )
             )
@@ -781,6 +880,32 @@ def attribute(records: Iterable[dict], prefix: str) -> list[Event]:
 
 READ_BYTES = 8 << 20  # how much of the store's tail `recent` reads
 CHUNK = 5_000  # records joined at a time when reading a range (tens of MB parsed, at most)
+
+
+def touched(rec: dict) -> set[str]:
+    """The mount namespaces an event's process and parent are in."""
+    if rec.get("k") != "ev":
+        return set()
+    body = next((v for k, v in (rec.get("e") or {}).items() if k.startswith("process_")), {}) or {}
+    return {i for i in (_mnt(body.get("process") or {}), _mnt(body.get("parent") or {})) if i}
+
+
+def around(
+    cat: monitorstore.Catalogue, boot: str, lo: int, hi: int, inodes: set[str]
+) -> list[dict]:
+    """What joining ``boot``'s events ``lo``–``hi``, which touch ``inodes``, takes from the
+    catalogue: the snapshot before them and the one after, and the namespace facts."""
+    before, after = cat.before(boot, lo), cat.after(boot, hi)
+    # the facts from the snapshot before to the one after (a container's init entering its
+    # namespace may sit in an earlier read than its first command)…
+    blo = before["seq"] if before else -1
+    window = cat.facts(boot, blo, after["seq"] if after else 1 << 62)
+    # …and, before that, what the join asks about every namespace the events touch: each fact
+    # carries its kind, so the newest few of some kinds (Catalogue.prior: podman entered its
+    # own at boot; a container's init may have entered hours ago) — what retention keeps
+    inodes = inodes | {str(f["inode"]) for f in window} | {str(f["outside"]) for f in window}
+    prior = [f for i in sorted(inodes) for f in cat.prior(boot, i, blo)]
+    return [s for s in (before, after) if s] + prior + window
 
 
 def join(records: list[dict], cat: monitorstore.Catalogue | None, prefix: str) -> list[Event]:
@@ -798,26 +923,11 @@ def join(records: list[dict], cat: monitorstore.Catalogue | None, prefix: str) -
             span[r["boot"]] = (min(lo, seq), max(hi, seq))
     near = []
     for boot, (lo, hi) in span.items():
-        before, after = cat.before(boot, lo), cat.after(boot, hi)
-        near += [s for s in (before, after) if s]
-        # the facts from the snapshot before to the one after (a container's init entering its
-        # namespace may sit in an earlier read than its first command)…
-        blo = before["seq"] if before else -1
-        window = cat.facts(boot, blo, after["seq"] if after else 1 << 62)
-        # …and, before that, what the join asks about every namespace the events touch: each fact
-        # carries its kind, so the newest few of some kinds (Catalogue.prior: podman entered its
-        # own at boot; a container's init may have entered hours ago) — what retention keeps
-        inodes = {str(f["inode"]) for f in window} | {str(f["outside"]) for f in window}
+        inodes: set[str] = set()
         for r in records:
-            if r.get("k") == "ev" and r.get("boot") == boot:
-                body = next((v for k, v in (r.get("e") or {}).items() if k.startswith("process_")),
-                            {}) or {}  # fmt: skip
-                for obj in (body.get("process") or {}, body.get("parent") or {}):
-                    inum = ((obj.get("ns") or {}).get("mnt") or {}).get("inum")
-                    if inum:
-                        inodes.add(str(inum))
-        prior = [f for i in sorted(inodes) for f in cat.prior(boot, i, blo)]
-        near += prior + window
+            if r.get("boot") == boot:
+                inodes |= touched(r)
+        near += around(cat, boot, lo, hi, inodes)
     # the snapshots after the records: attribute() orders boots by first appearance, and the
     # events must come out in store order (a hook's cursor moves by them)
     return attribute([*records, *near, {"k": "engine", "containers": cat.claims()}], prefix)
@@ -930,6 +1040,13 @@ def between(since: str, until: str, prefix: str, notes: list[str]) -> Iterator[E
 # ── `fy monitor` ──────────────────────────────────────────────────────────────────────
 
 
+def printable(text: str) -> str:
+    """``text`` as text: whatever could move a terminal's cursor or start a line of its own is
+    shown as its escape. A program's name and arguments, and a container's, are the box's choice,
+    and escapes are kept visible rather than dropped: they are part of what it did."""
+    return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in text)
+
+
 def _who(e: Event) -> str:
     label = e.who
     if e.who == "container":
@@ -939,6 +1056,8 @@ def _who(e: Event) -> str:
 
 def store_summary() -> str:
     """How much the store holds on your computer, against its budget, and how far back."""
+    from . import monitorevidence
+
     segs = monitorstore.segments()
     used = sum(monitorstore.disk_size(s) for s in segs)
     cap, note = monitorstore.budget_setting()
@@ -952,8 +1071,11 @@ def store_summary() -> str:
         finally:
             cat.close()
     since = f", events from {oldest[:19].replace('T', ' ')} UTC" if oldest else ""
-    warn = f" ⚠ {note}" if note else ""
-    return f"store: {used / 2**20:.0f} of {cap >> 20} MB{since}{warn}"
+    warn = "".join(f" ⚠ {printable(n)}" for n in (note, monitorstore.index_note()) if n)
+    evidence = monitorevidence.summary()
+    return f"store: {used / 2**20:.0f} of {cap >> 20} MB{since}{warn}" + (
+        f"; {evidence} (`fy monitor evidence`)" if evidence else ""
+    )
 
 
 def current_boot() -> str:
@@ -962,11 +1084,12 @@ def current_boot() -> str:
     return path.split("/", 1)[0].split("-", 1)[-1] if path else ""
 
 
-def crossing_note(boot: str | None = None) -> str:
+def crossing_note(boot: str | None = None, now: float | None = None) -> str:
     """One line when something crossed out of a container in ``boot`` (default: the current one),
     else "": how many the store holds and the first — from which every hook's ``who`` stops
     filtering that boot (:mod:`foldyard.monitorhooks`). Read from the catalogue as the pull left it
-    (the pull judges a crossing within a pull of the snapshot after it)."""
+    (the pull judges a crossing within a pull of the snapshot after it) — or, with none judged,
+    that one may have happened which judging keeps failing on."""
     boot = current_boot() if boot is None else boot
     if not boot:
         return ""
@@ -976,15 +1099,22 @@ def crossing_note(boot: str | None = None) -> str:
     try:
         found = cat.crossings(boot)
         claims = cat.claims() if found else {}
+        overdue = None if found else cat.overdue(boot, time.time() if now is None else now)
     except Exception:
         return ""
     finally:
         cat.close()
+    if overdue is not None:
+        at = overdue[1][:19].replace("T", " ")
+        return (
+            f"a process may have crossed out of a container at {at} UTC in this VM boot: "
+            f"{_UNJUDGED} — hooks treat it as a crossing until it is judged"
+        )
     if not found:
         return ""
     _, t, cid = found[0]
     meta = claims.get(cid) or {}
-    source = f" from {meta.get('name') or cid[:12]}" if cid else ""
+    source = f" from {printable(meta.get('name') or cid[:12])}" if cid else ""
     n = len(found)
     return (
         f"{n} process{'es' if n > 1 else ''} crossed out of a container in this VM boot (of "
@@ -1033,18 +1163,19 @@ def show(
         if as_json:
             print(json.dumps(asdict(e)))
         else:
-            what = e.detail or e.args
-            stamp = e.time[:19].replace("T", " ") if ranged else e.time[11:19]
-            print(f"{stamp}  {_who(e):<28.28}  {e.kind:<7}  {e.binary:<28.28}  {what[:80]}")
+            what = printable((e.detail or e.args)[:80])
+            stamp = printable(e.time[:19].replace("T", " ") if ranged else e.time[11:19])
+            who, kind, binary = printable(_who(e)), printable(e.kind), printable(e.binary)
+            print(f"{stamp}  {who:<28.28}  {kind:<7}  {binary:<28.28}  {what[:80]}")
     if as_json:
         for note in notes:
-            print(f"⚠ {note}", file=sys.stderr)
+            print(f"⚠ {printable(note)}", file=sys.stderr)
         return 0
     if not shown:
         where = f" for worktree '{worktree}'" if worktree else ""
         print(("no monitor events in that range" if ranged else "no monitor events yet") + where)
     for note in notes:
-        print(f"⚠ {note}")
+        print(f"⚠ {printable(note)}")
     cur = Cursor.load()
     age = f"{time.time() - cur.pulled:.0f}s ago" if cur.pulled else "never"
     print(
@@ -1056,9 +1187,10 @@ def show(
         "VM's or podman's namespace. Times are UTC."
     )
     print(f"— {store_summary()}")
-    note = crossing_note()
-    if note:
+    from . import monitorevidence
+
+    for note in filter(None, (crossing_note(), monitorevidence.note())):
         print(f"⚠ {note}")
     if cur.error:
-        print(f"⚠ the last pull failed: {cur.error}")
+        print(f"⚠ the last pull failed: {printable(cur.error)}")
     return 0

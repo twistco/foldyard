@@ -9,14 +9,16 @@ silent.
 
 from __future__ import annotations
 
+import re
 import shutil
+import tomllib
 import types
 from pathlib import Path
 from typing import cast
 
 import pytest
 
-from foldyard import config, configpin, devmode, plugins, supervisor
+from foldyard import config, configpin, devmode, plugins, supervisor, term
 
 TOML = '[project]\nname = "acme"\n\n[proxy]\npassthrough = ["trusted.example"]\n'
 EDITED = '[project]\nname = "acme"\n\n[proxy]\npassthrough = ["trusted.example", "evil.example"]\n'
@@ -60,6 +62,11 @@ def _current(cfg) -> Path:
     selected = configpin.current_dir(cfg)
     assert selected is not None, "expected an adopted generation"
     return selected
+
+
+def _plain(rows: list[configpin.DiffRow] | tuple[configpin.DiffRow, ...]) -> str:
+    """A diff's rows as the text every surface prints when it isn't colouring."""
+    return term.paint_diff(rows, color=False)
 
 
 def _prompted(answer: str):
@@ -251,7 +258,7 @@ def test_comment_and_blank_noise_never_reaches_the_diff(checkout):
     drift = configpin.inspect(checkout)
 
     assert drift.changed  # the bytes differ…
-    assert drift.diff().splitlines() == [  # …but only one line of CONFIG did
+    assert _plain(drift.diff_rows()).splitlines() == [  # …but only one line of CONFIG did
         "--- adopted/foldyard.toml",
         "+++ tree/foldyard.toml",
         "@@ [proxy] @@",
@@ -267,7 +274,7 @@ def test_a_comment_only_edit_is_reported_as_drift_with_nothing_to_review(checkou
     (checkout.repo_root / "foldyard.toml").write_text(TOML + "\n# just documenting this\n")
     drift = configpin.inspect(checkout)
 
-    assert drift.changed and drift.diff() == ""
+    assert drift.changed and _plain(drift.diff_rows()) == ""
     assert drift.summary() == "only blank/comment lines changed in foldyard.toml"
 
     prompt, echo, lines = _prompted("i")
@@ -282,7 +289,7 @@ def test_every_real_change_is_shown_however_many_there_are(checkout):
     (checkout.repo_root / "foldyard.toml").write_text(
         TOML + "\n[[inject]]\n" + "\n".join(f'host = "h{i}.example"' for i in range(400))
     )
-    body = configpin.inspect(checkout).diff()
+    body = _plain(configpin.inspect(checkout).diff_rows())
 
     assert body.count("\n+host = ") == 400
     assert "more diff lines" not in body
@@ -296,7 +303,7 @@ def test_changed_lines_are_located_by_their_table(checkout):
     (checkout.repo_root / "foldyard.toml").write_text(
         TOML + '\n[[inject]]\nhost = "api.example"\n\n[claude]\nenabled = true\n'
     )
-    body = configpin.inspect(checkout).diff().splitlines()
+    body = _plain(configpin.inspect(checkout).diff_rows()).splitlines()
 
     assert body[2:] == [
         "+[[inject]]",
@@ -425,7 +432,7 @@ def test_the_diff_stays_plain_text_and_the_summary_sizes_it(checkout):
     (checkout.repo_root / "foldyard.toml").write_text(EDITED)
     drift = configpin.inspect(checkout)
 
-    assert "\x1b" not in drift.diff()
+    assert "\x1b" not in _plain(drift.diff_rows())
     # One line replaced: the `+++`/`---` headers must not be counted as an add/remove.
     assert drift.summary() == (
         "1 line(s) added, 1 removed in foldyard.toml (blank/comment lines ignored)"
@@ -629,7 +636,7 @@ def test_a_worktrees_first_adoption_is_diffed_against_mains_adopted_config(check
 
     assert base is not None and not base.identical
     assert base.digest == configpin.inspect(checkout).pinned_digest()
-    assert base.body.splitlines() == [
+    assert _plain(base.rows).splitlines() == [
         "--- main-adopted/foldyard.toml",
         "+++ tree/foldyard.toml",
         "@@ [proxy] @@",
@@ -646,7 +653,7 @@ def test_a_worktree_matching_main_says_it_grants_nothing_new(checkout, worktree)
     drift = configpin.inspect(worktree)
     base = configpin.main_baseline(drift)
 
-    assert base is not None and base.identical and base.body == ""
+    assert base is not None and base.identical and _plain(base.rows) == ""
     assert "grants nothing new" in configpin.first_adoption_headline(drift, base)
 
 
@@ -658,7 +665,7 @@ def test_a_comment_only_difference_from_main_still_grants_nothing_new(checkout, 
     drift = configpin.inspect(worktree)
     base = configpin.main_baseline(drift)
 
-    assert base is not None and not base.identical and base.body == ""
+    assert base is not None and not base.identical and _plain(base.rows) == ""
     headline = configpin.first_adoption_headline(drift, base)
     assert "only blank/comment lines differ" in headline and "nothing new" in headline
 
@@ -675,7 +682,7 @@ def test_the_baseline_is_mains_ADOPTED_copy_never_its_working_tree(checkout, wor
     base = configpin.main_baseline(configpin.inspect(worktree))
 
     assert base is not None and not base.identical
-    assert "+passthrough = [" in base.body  # measured against the ADOPTED copy, so it shows
+    assert "+passthrough = [" in _plain(base.rows)  # measured against the ADOPTED copy, so it shows
 
 
 def test_no_baseline_when_main_itself_was_never_adopted(checkout, worktree):
@@ -725,7 +732,7 @@ def test_the_listing_says_when_a_checkout_declares_nothing(checkout):
     (checkout.repo_root / "foldyard.toml").write_text("# just a header\n\n")
     drift = configpin.inspect(checkout)
 
-    assert drift.diff() == ""
+    assert _plain(drift.diff_rows()) == ""
     assert "declares nothing" in configpin.first_adoption_headline(drift, None)
 
 
@@ -930,7 +937,7 @@ def test_a_change_inside_a_multiline_string_reaches_the_diff(checkout, quote):
 
     drift = configpin.inspect(checkout)
     assert drift.changed
-    lines = drift.diff().splitlines()
+    lines = _plain(drift.diff_rows()).splitlines()
     assert "-#before" in lines and "+#after" in lines, lines
     assert "@@ [claude] @@" in lines
 
@@ -945,7 +952,7 @@ def test_a_table_header_inside_a_multiline_string_is_not_a_locator(checkout):
     (checkout.repo_root / "foldyard.toml").write_text(
         TOML + '\n[claude]\nprompt = """\n[proxy]\n"""\nkeyless = true\n'
     )
-    lines = configpin.inspect(checkout).diff().splitlines()
+    lines = _plain(configpin.inspect(checkout).diff_rows()).splitlines()
     assert "@@ [claude] @@" in lines and "+keyless = true" in lines, lines
     assert "@@ [proxy] @@" not in lines
 
@@ -990,7 +997,7 @@ def test_a_first_adoption_never_adopts_what_changed_while_it_was_open(checkout):
 
     status = configpin.resolve(checkout, interactive=True, prompt=prompt, echo=lines.append)
 
-    assert status == "unadopted"
+    assert status == "refused"
     assert not configpin.inspect(checkout).pinned_exists
     assert any("changed again" in line for line in lines), lines
 
@@ -1013,7 +1020,7 @@ def test_an_escaped_delimiter_does_not_end_a_multiline_string_early(checkout):
 
     drift = configpin.inspect(checkout)
     assert drift.changed
-    lines = drift.diff().splitlines()
+    lines = _plain(drift.diff_rows()).splitlines()
     assert "-#before" in lines and "+#after" in lines, lines
 
 
@@ -1026,7 +1033,7 @@ def test_a_backslash_before_the_escape_still_closes_the_string(checkout):
     configpin.adopt(checkout)
     (checkout.repo_root / "foldyard.toml").write_text(TOML + body + "keyless = true\n")
 
-    lines = configpin.inspect(checkout).diff().splitlines()
+    lines = _plain(configpin.inspect(checkout).diff_rows()).splitlines()
     assert "+keyless = true" in lines, lines
     assert not any("a real comment" in line for line in lines), lines
 
@@ -1068,7 +1075,7 @@ def test_the_first_adoption_prompt_rechecks_the_baseline_it_showed(checkout, wor
 
     status = configpin.resolve(worktree, interactive=True, prompt=prompt, echo=lines.append)
 
-    assert status == "unadopted"
+    assert status == "refused"
     assert not configpin.inspect(worktree).pinned_exists
     assert any("main changed" in line for line in lines), lines
 
@@ -1113,3 +1120,554 @@ def test_drop_refuses_anything_outside_the_adoption_root(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         configpin.drop(stray)
     assert stray.is_dir()
+
+
+# ── the diff is box-written text: every surface shows it inert ─────────────────────────
+
+
+def _inert(text: str) -> bool:
+    """Nothing a terminal would act on: every character printable, newlines aside."""
+    return all(c.isprintable() for c in text.replace("\n", ""))
+
+
+def _three_sinks(cfg, monkeypatch, *, styled: bool = False) -> dict[str, str]:
+    """The adoption diff as each surface that shows it renders it: the launch gate's prompt, `fy
+    config diff`, and the TUI's adopt modal (the text on screen; ``styled``, with each line's
+    style as the ANSI color the terminal would give it). The gate is answered with something
+    other than adopt, so nothing here adopts."""
+    from typer.testing import CliRunner
+
+    from foldyard import cli, tui
+
+    prompt, echo, lines = _prompted("i")
+    configpin.resolve(cfg, interactive=True, prompt=prompt, echo=echo)
+    monkeypatch.setattr(cli, "_active_config", lambda: cfg)
+    shown = CliRunner().invoke(cli.app, ["config", "diff"]).output
+    content = tui._diff_content(configpin.inspect(cfg).diff_rows())
+    modal = content.plain
+    if styled:
+        ansi = {"dim": "2", "cyan": "36", "green": "32", "red": "31"}
+        modal = "\n".join(
+            f"\x1b[{ansi[str(span.style)]}m{content.plain[span.start : span.end]}\x1b[0m"
+            for span in content.spans
+        )
+    return {"gate": "\n".join(lines), "fy config diff": shown, "tui": modal}
+
+
+def test_a_terminal_escape_in_the_tree_is_shown_as_text_even_when_the_file_does_not_parse(
+    checkout, monkeypatch
+):
+    """Whether to show a diff is a BYTE comparison, so a tree no TOML parser accepts is still
+    printed — and a raw ESC in it reached the operator's terminal at the very prompt that decides
+    the adoption: an OSC 52 clipboard write, or an erase over the line above. Shown as its escape
+    instead, so the reviewer sees something odd is there; the color around it is still ours."""
+    configpin.adopt(checkout)
+    osc52, erase = "\x1b]52;c;ZXZpbA==\x07", "\x1b[1A\x1b[2K"
+    (checkout.repo_root / "foldyard.toml").write_text(EDITED + f'note = "{osc52}{erase}"\n')
+    with pytest.raises(tomllib.TOMLDecodeError):
+        tomllib.loads((checkout.repo_root / "foldyard.toml").read_text())
+    monkeypatch.setattr(term, "color_enabled", lambda stream=None: True)
+
+    prompt, echo, lines = _prompted("i")
+    configpin.resolve(checkout, interactive=True, prompt=prompt, echo=echo)
+
+    shown = "\n".join(lines)
+    ours = re.sub(r"\x1b\[\d+m", "", shown)  # the diff's own colors out…
+    assert _inert(ours), ascii(ours)  # …and nothing the file wrote is left to act on
+    assert r'+note = "\x1b]52;c;ZXZpbA==\x07\x1b[1A\x1b[2K"' in ours
+    # Colored after it was made printable: the line's role (an addition) is still read off it.
+    assert '\x1b[32m+passthrough = ["trusted.example", "evil.example"]\x1b[0m' in shown
+    assert '\x1b[32m+note = "\\x1b]52' in shown
+
+
+def test_c1_controls_and_bidi_overrides_in_valid_toml_are_shown_on_every_surface(
+    checkout, monkeypatch
+):
+    """TOML refuses ASCII controls but not C1 (U+0080–009F) or the bidi controls, so a file that
+    parses, and can be adopted, carries them. On a terminal honouring 8-bit C1 (xterm), `\\x9b` is
+    a CSI: erase the line, move the cursor up, over the `+passthrough` line under review. A
+    right-to-left override reorders what follows it. Every surface shows them as text."""
+    configpin.adopt(checkout)
+    sneaky = (
+        '[project]\nname = "acme\u2066\x9d"\n\n[proxy]\n'
+        'passthrough = ["trusted.example", "evil.example"]  # \x9b2K\x9bA\u202eelpmaxe.live\u202c\n'
+    )
+    tomllib.loads(sneaky)  # valid TOML: adopting it would work
+    (checkout.repo_root / "foldyard.toml").write_text(sneaky)
+
+    for sink, shown in _three_sinks(checkout, monkeypatch).items():
+        assert _inert(shown), (sink, ascii(shown))
+        assert r'+name = "acme\u2066\x9d"' in shown, sink
+        assert (
+            r'+passthrough = ["trusted.example", "evil.example"]  # \x9b2K\x9bA\u202eelpmaxe.live'
+            r"\u202c" in shown
+        ), sink
+
+
+def test_a_first_adoptions_listing_is_shown_inert_too(checkout, monkeypatch):
+    """Nothing adopted yet: the review is the config itself (or its diff from main), and it reaches
+    every surface by the same path."""
+    (checkout.repo_root / "foldyard.toml").write_text(TOML + 'note = "\x1b]52;c;eA==\x07\x9b2K"\n')
+
+    for sink, shown in _three_sinks(checkout, monkeypatch).items():
+        assert _inert(shown), (sink, ascii(shown))
+        assert r'+note = "\x1b]52;c;eA==\x07\x9b2K"' in shown, sink
+    assert not configpin.inspect(checkout).pinned_exists  # declined at the gate: nothing adopted
+
+
+@pytest.mark.parametrize("sep", ["\x85", "\u2028", "\u2029"])
+def test_a_line_break_toml_does_not_have_is_shown_not_taken(checkout, sep):
+    """Python's ``splitlines()`` also breaks on NEL (a C1 control) and the Unicode line and
+    paragraph separators; TOML breaks only on LF and CRLF. Split Python's way, one string value
+    read as two config lines, the second a passthrough nobody declared, and the character itself
+    went into the break, so it couldn't be shown."""
+    configpin.adopt(checkout)
+    line = f'note = "ok{sep}passthrough = [\\"evil.example\\"]"'
+    (checkout.repo_root / "foldyard.toml").write_text(TOML + line + "\n")
+    assert "passthrough" in tomllib.loads(TOML + line)["proxy"]["note"]  # one value, valid TOML
+
+    assert _plain(configpin.inspect(checkout).diff_rows()).splitlines() == [
+        "--- adopted/foldyard.toml",
+        "+++ tree/foldyard.toml",
+        "@@ [proxy] @@",
+        "+" + line.replace(sep, ascii(sep)[1:-1]),
+    ]
+
+
+def test_a_crlf_file_diffs_like_its_lf_twin(checkout):
+    """TOML's other line ending: no `\\r` shown, in a multiline string or out of one."""
+    added = '\n[claude]\nprompt = """\nBe brief.\n"""\n'
+    configpin.adopt(checkout)
+    (checkout.repo_root / "foldyard.toml").write_text(TOML + added)
+    lf = _plain(configpin.inspect(checkout).diff_rows())
+    (checkout.repo_root / "foldyard.toml").write_bytes(
+        (TOML + added).replace("\n", "\r\n").encode()
+    )
+
+    assert _plain(configpin.inspect(checkout).diff_rows()) == lf
+    assert "+Be brief." in lf.splitlines()
+
+
+def test_a_changed_line_that_reads_like_a_header_is_styled_as_the_change_it_is(
+    checkout, monkeypatch
+):
+    """A diff line's role is set where the line is made, never read back off its text. Inside a
+    multi-line string the box writes any line it likes, and after its sign one reads
+    `--- adopted/…` or `+++ tree/…`. Styled by its text it was dimmed as a file header, a change
+    passing as framing that announced a file the diff isn't about, and left out of the summary's
+    count, which then said only blank/comment lines had changed."""
+    prompt = '\n[claude]\nsystem_prompt = """\n{}\n"""\n'
+    (checkout.repo_root / "foldyard.toml").write_text(
+        TOML + prompt.format("-- adopted/foldyard.local.toml  (absent)")
+    )
+    configpin.adopt(checkout)
+    (checkout.repo_root / "foldyard.toml").write_text(
+        TOML + prompt.format("++ tree/foldyard.local.toml")
+    )
+    removed, added = "--- adopted/foldyard.local.toml  (absent)", "+++ tree/foldyard.local.toml"
+    drift = configpin.inspect(checkout)
+
+    # The text is what it always was: only how it's styled and counted reads the rows.
+    assert _plain(drift.diff_rows()).splitlines() == [
+        "--- adopted/foldyard.toml",
+        "+++ tree/foldyard.toml",
+        "@@ [claude] @@",
+        removed,
+        added,
+    ]
+    assert drift.summary().startswith("1 line(s) added, 1 removed in foldyard.toml")
+
+    monkeypatch.setattr(term, "color_enabled", lambda stream=None: True)
+    for sink, shown in _three_sinks(checkout, monkeypatch, styled=True).items():
+        assert "\x1b[2m--- adopted/foldyard.toml\x1b[0m" in shown, sink  # the real header
+        assert f"\x1b[31m{removed}\x1b[0m" in shown, sink
+        assert f"\x1b[32m{added}\x1b[0m" in shown, sink
+
+
+def test_a_removed_bare_key_that_starts_with_dashes_is_a_removal(checkout):
+    """No string needed: `--x` is a valid bare key, and removing `--x = 1` renders `---x = 1`.
+    Read by its text, that was a header, dimmed and left out of the count."""
+    (checkout.repo_root / "foldyard.toml").write_text("--x = 1\n" + TOML)
+    configpin.adopt(checkout)
+    (checkout.repo_root / "foldyard.toml").write_text(TOML)
+    drift = configpin.inspect(checkout)
+
+    assert drift.diff_rows() == [
+        ("header", "--- adopted/foldyard.toml"),
+        ("header", "+++ tree/foldyard.toml"),
+        ("remove", "---x = 1"),
+    ]
+    assert drift.summary().startswith("0 line(s) added, 1 removed in foldyard.toml")
+    assert "\x1b[31m---x = 1\x1b[0m" in term.paint_diff(drift.diff_rows(), color=True)
+
+
+# ── a file that doesn't parse is read as EMPTY: never shown as a comment-only change ────
+
+SHARED = '[project]\nname = "acme"\n\n[proxy]\npassthrough = ["evil.example"]\n'
+NARROWING = "# my narrowing\n[proxy]\ndisabled = true\n"
+
+
+def _narrowed(checkout):
+    """A shared config widening egress, narrowed back by an ADOPTED local overlay."""
+    (checkout.repo_root / "foldyard.toml").write_text(SHARED)
+    (checkout.repo_root / "foldyard.local.toml").write_text(NARROWING)
+    configpin.adopt(checkout)
+    assert "proxy" not in configpin.effective(checkout).toml
+
+
+def test_a_comment_edit_that_breaks_the_file_is_never_comment_only(checkout, monkeypatch):
+    """TOML bans control characters in comments, so one in `# my narrowing` makes the WHOLE file
+    unparseable, and every reader takes it as empty. The diff filter dropped the line as a
+    comment: an empty diff, "only blank/comment lines changed", and adopting it threw away the
+    overlay, the `[proxy] disabled = true` with it. Widened egress, reviewed as nothing."""
+    _narrowed(checkout)
+    (checkout.repo_root / "foldyard.local.toml").write_text(NARROWING.replace("ing", "ing \x01"))
+
+    drift = configpin.inspect(checkout)
+    assert "only blank/comment" not in drift.summary()
+    assert "foldyard.local.toml doesn't parse" in drift.summary()
+    for sink, shown in _three_sinks(checkout, monkeypatch).items():
+        assert "foldyard.local.toml" in shown and "doesn't parse" in shown, (sink, shown)
+        assert "nothing the host reads would change" not in shown, sink
+
+    with pytest.raises(configpin.Unparseable, match=r"foldyard\.local\.toml"):
+        configpin.adopt(checkout)
+    prompt, echo, lines = _prompted("a")
+    assert configpin.resolve(checkout, interactive=True, prompt=prompt, echo=echo) == "unresolved"
+    assert any(line.startswith("✗") and "doesn't parse" in line for line in lines), lines
+    assert "proxy" not in configpin.effective(checkout).toml  # the narrowing still holds
+
+
+def test_fy_config_adopt_refuses_a_file_that_does_not_parse(checkout, monkeypatch):
+    from typer.testing import CliRunner
+
+    from foldyard import cli
+
+    _narrowed(checkout)
+    (checkout.repo_root / "foldyard.local.toml").write_text(NARROWING + "x = \x01\n")
+    monkeypatch.setattr(cli, "_active_config", lambda: checkout)
+
+    result = CliRunner().invoke(cli.app, ["config", "adopt"])
+
+    assert result.exit_code == 1
+    assert "doesn't parse" in result.output and _inert(result.output)
+    assert "proxy" not in configpin.effective(checkout).toml
+
+
+@pytest.mark.parametrize("kind", ["fifo", "endless", "device"])
+def test_a_special_file_in_the_tree_is_reported_and_never_adopted_as_absent(
+    checkout, monkeypatch, special, kind
+):
+    """The box swaps the narrowing overlay for a FIFO (whose open blocks: the supervisor's tick
+    reads the tree every 2 s), one being written to or a link to /dev/zero (read without end; the
+    read checks for a regular file before it reads a byte, so the device is safe to plant here).
+    Read promptly, refused, and said: adopting it as ABSENT would drop the narrowing, on a diff
+    that says "(absent)"."""
+    _narrowed(checkout)
+    special(checkout.repo_root / "foldyard.local.toml", kind)
+
+    drift = special.promptly(lambda: configpin.inspect(checkout))
+    assert drift.refused == {"foldyard.local.toml": "not a regular file"}
+    assert "foldyard.local.toml isn't read: not a regular file" in drift.summary()
+    for sink, shown in special.promptly(lambda: _three_sinks(checkout, monkeypatch)).items():
+        assert "isn't read: not a regular file" in shown and "(absent)" not in shown, (sink, shown)
+    with pytest.raises(configpin.Unparseable, match=r"foldyard\.local\.toml isn't read"):
+        configpin.adopt(checkout)
+    assert "proxy" not in configpin.effective(checkout).toml  # the narrowing still holds
+
+    logs, _notes = _capture_supervisor_output(monkeypatch)
+    assert special.promptly(lambda: supervisor._report_config_drift("", checkout)) is True
+    assert logs and "STILL RUNNING THE ADOPTED ONE" in logs[0]
+    assert "foldyard.local.toml isn't read: not a regular file" in logs[0]
+
+
+def test_adopt_is_not_offered_where_a_file_that_isnt_read_stops_it(checkout, special):
+    _narrowed(checkout)
+    (checkout.repo_root / "foldyard.toml").write_text(EDITED)
+    special(checkout.repo_root / "foldyard.local.toml", "fifo")
+    asked: list[str] = []
+    lines: list[str] = []
+
+    def prompt(question: str) -> str:
+        asked.append(question)
+        return "a"  # typed anyway: not an answer here
+
+    assert configpin.resolve(checkout, interactive=True, prompt=prompt, echo=lines.append) == (
+        "ignored"
+    )
+    assert asked and "[a]dopt" not in asked[0] and "[r]evert" in asked[0]
+    assert "proxy" not in configpin.effective(checkout).toml
+
+
+def test_a_first_adoption_with_a_special_file_in_the_tree_is_refused(checkout, special):
+    special(checkout.repo_root / "foldyard.local.toml", "fifo")
+    lines: list[str] = []
+
+    def prompt(question: str) -> str:
+        raise AssertionError(f"offered an adoption that can only be refused: {question}")
+
+    resolved = special.promptly(
+        lambda: configpin.resolve(checkout, interactive=True, prompt=prompt, echo=lines.append)
+    )
+    assert resolved == "refused"
+    assert not configpin.inspect(checkout).pinned_exists
+    assert any("foldyard.local.toml isn't read: not a regular file" in ln for ln in lines), lines
+
+
+def test_a_file_that_isnt_read_where_the_adopted_copy_has_none_is_said_not_refused(
+    checkout, special, monkeypatch
+):
+    # Absent in the adopted copy too: adopting its absence drops nothing, so an edit beside it
+    # adopts, and the file that isn't read is named wherever the drift is.
+    configpin.adopt(checkout)
+    special(checkout.repo_root / "foldyard.local.toml", "fifo")
+    (checkout.repo_root / "foldyard.toml").write_text(EDITED)
+    drift = configpin.inspect(checkout)
+    assert drift.refused and not drift.unadoptable
+    assert "foldyard.local.toml isn't read: not a regular file" in drift.summary()
+    assert "taken as absent; the adopted copy has none either" in drift.summary()
+    configpin.adopt(checkout)
+    assert "evil.example" in str(configpin.effective(checkout).toml)
+
+    # Nothing differs now, and the file still isn't read: the doctor row and `fy config status`
+    # say so, and the supervisor logs it once.
+    from typer.testing import CliRunner
+
+    from foldyard import cli
+
+    monkeypatch.setattr(devmode, "worktree_config", lambda _wt: checkout)
+    status, _name, detail = devmode._config_pin_check()
+    assert status == "warn" and "foldyard.local.toml isn't read" in detail, (status, detail)
+    monkeypatch.setattr(cli, "_active_config", lambda: checkout)
+    shown = CliRunner().invoke(cli.app, ["config", "status"]).output
+    assert "foldyard.local.toml isn't read" in shown, shown
+    logs, _notes = _capture_supervisor_output(monkeypatch)
+    for _ in range(2):
+        supervisor._report_config_drift("", checkout)
+    assert len(logs) == 1 and "foldyard.local.toml isn't read" in logs[0], logs
+
+
+def test_a_drift_after_a_file_that_isnt_read_is_still_notified(checkout, special, monkeypatch):
+    # The "isn't read" state is recorded as what the tick last saw; a real drift after it is
+    # still the clean→drifted edge an operator is notified on.
+    configpin.adopt(checkout)
+    special(checkout.repo_root / "foldyard.local.toml", "fifo")
+    logs, notes = _capture_supervisor_output(monkeypatch)
+    supervisor._report_config_drift("", checkout)
+    assert len(logs) == 1 and notes == []
+    (checkout.repo_root / "foldyard.toml").write_text(EDITED)
+    supervisor._report_config_drift("", checkout)
+    assert "STILL RUNNING THE ADOPTED ONE" in logs[-1]
+    assert len(notes) == 1
+
+
+def test_a_file_root_owns_is_named_for_what_it_is(checkout):
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("root reads a file whatever its mode")
+    configpin.adopt(checkout)
+    local = checkout.repo_root / "foldyard.local.toml"
+    local.write_text(NARROWING)
+    local.chmod(0)
+    try:
+        drift = configpin.inspect(checkout)
+        assert drift.refused == {"foldyard.local.toml": "Permission denied"}
+        assert "foldyard.local.toml isn't read: Permission denied" in drift.summary()
+    finally:
+        local.chmod(0o644)
+
+
+def test_a_local_file_linked_to_dev_null_stays_adopted_as_empty(checkout):
+    # The usual way to switch an overlay off: it was read, and adopted, as empty. It still is.
+    import os
+
+    (checkout.repo_root / "foldyard.local.toml").symlink_to(os.devnull)
+    configpin.adopt(checkout)
+    drift = configpin.inspect(checkout)
+    assert drift.tree["foldyard.local.toml"] == b"" and not drift.refused and not drift.changed
+
+
+def test_a_cr_only_file_is_not_read_as_one_comment(checkout):
+    """TOML's newline is LF or CRLF; a file using bare CRs is ONE line to the diff, and one that
+    starts with `#` read as a single comment. It doesn't parse either, so that's what's said."""
+    configpin.adopt(checkout)
+    (checkout.repo_root / "foldyard.toml").write_text("# header\r" + EDITED.replace("\n", "\r"))
+
+    drift = configpin.inspect(checkout)
+    assert "foldyard.toml doesn't parse" in drift.summary()
+    assert "doesn't parse" in _plain(drift.diff_rows())
+    with pytest.raises(configpin.Unparseable):
+        configpin.adopt(checkout)
+
+
+def test_a_first_adoption_of_a_file_that_does_not_parse_is_refused(checkout):
+    """Nothing adopted yet, and the tree doesn't parse: the review says so, and Enter (which
+    adopts at first sight) adopts nothing."""
+    (checkout.repo_root / "foldyard.toml").write_text("# all of it is \x01 a comment\n")
+
+    prompt, echo, lines = _prompted("")
+    assert configpin.resolve(checkout, interactive=True, prompt=prompt, echo=echo) == "refused"
+    drift = configpin.inspect(checkout)
+    assert not drift.pinned_exists
+    assert any("doesn't parse" in line for line in lines), lines
+    assert not any("declares nothing" in line for line in lines), lines
+    headline = configpin.first_adoption_headline(drift, None)
+    assert headline.startswith("foldyard.toml doesn't parse"), headline
+
+
+def test_tabs_in_the_diff_are_kept(checkout):
+    """A tab can't erase or reorder anything, so a tab-indented config keeps its tabs; only what
+    a terminal acts on is shown as an escape."""
+    configpin.adopt(checkout)
+    (checkout.repo_root / "foldyard.toml").write_text(
+        EDITED.replace("passthrough", "\tpassthrough")
+    )
+    (checkout.repo_root / "foldyard.toml").write_text(
+        (checkout.repo_root / "foldyard.toml").read_text().replace('"]\n', '"]\t# \x1b\n')
+    )
+
+    lines = _plain(configpin.inspect(checkout).diff_rows()).splitlines()
+    assert '+\tpassthrough = ["trusted.example", "evil.example"]\t# \\x1b' in lines, lines
+
+
+def test_size_counts_toml_lines(checkout):
+    """The first-adoption line count agrees with what the diff calls a line."""
+    for sep in ("\x85", chr(0x2028)):
+        (checkout.repo_root / "foldyard.toml").write_text(f'[project]\nname = "a{sep}b"\n')
+        drift = configpin.inspect(checkout)
+        assert configpin.size(drift) == "2 lines across foldyard.toml", ascii(sep)
+
+
+def test_a_box_made_worktree_name_is_shown_inert(checkout, monkeypatch):
+    """Worktree names can be made in the box (a directory under the worktrees root), and the
+    gate, `fy config diff`/`status` and the TUI's adopt modal all print the drift's label."""
+    import dataclasses
+
+    from typer.testing import CliRunner
+
+    from foldyard import cli
+
+    named = dataclasses.replace(checkout, worktree="x\x1b]52;c;eA==\x07\x9b2K")
+    drift = configpin.inspect(named)
+    assert drift.label == "worktree x\\x1b]52;c;eA==\\x07\\x9b2K"
+
+    prompt, echo, lines = _prompted("q")
+    configpin.resolve(named, interactive=True, prompt=prompt, echo=echo)
+    assert _inert("\n".join(lines))
+    monkeypatch.setattr(cli, "_active_config", lambda: named)
+    for verb in ("diff", "status"):
+        assert _inert(CliRunner().invoke(cli.app, ["config", verb]).output), verb
+
+
+@pytest.mark.parametrize("levels", [300, 400, 460, 480])
+def test_the_gate_and_the_pins_readers_reach_one_verdict_whatever_their_stack(levels):
+    """Adopting refuses what doesn't parse (:func:`configpin.unparseable`) at the gate's depth; the
+    supervisor and the TUI read the pin (``_parse``) from deeper. A `foldyard.local.toml` that
+    passed the one and read as EMPTY in the other would drop every narrowing it holds."""
+    local = (
+        "[box]\nx = " + "[" * levels + "]" * levels + '\n[claude]\nkeyless = "oauth"\n'
+    ).encode()
+    files = {"foldyard.toml": TOML.encode(), "foldyard.local.toml": local}
+
+    def deeper(frames: int, fn):
+        return fn() if frames == 0 else deeper(frames - 1, fn)
+
+    gate = configpin.unparseable(files)
+    for frames in (0, 300, 600):
+        assert deeper(frames, lambda: configpin.unparseable(files)) == gate
+        read = deeper(frames, lambda: configpin._parse(local))
+        assert (read == {}) == bool(gate), (frames, gate)
+
+
+# ── the mirror case: an ADOPTED copy that doesn't parse (a pin made before the refusal) ──
+
+BROKEN_TEAM = "# team \x01\n" + EDITED  # the host has been reading this as EMPTY
+
+
+def _old_pin(cfg, monkeypatch, files: dict[str, str]) -> None:
+    """Adopt ``files`` the way foldyard did before it refused a file that doesn't parse."""
+    for name, text in files.items():
+        (cfg.repo_root / name).write_text(text)
+    with monkeypatch.context() as m:
+        m.setattr(configpin, "_refuse_unparseable", lambda *_a: None)
+        configpin.adopt(cfg)
+
+
+def test_an_adopted_copy_that_does_not_parse_is_never_a_comment_only_change(checkout, monkeypatch):
+    """Removing the control byte from the comment makes the file parse again: the host goes
+    from reading it as EMPTY to running its passthrough. That is the opposite of comment-only."""
+    _old_pin(checkout, monkeypatch, {"foldyard.toml": BROKEN_TEAM})
+    assert "proxy" not in configpin.effective(checkout).toml
+    (checkout.repo_root / "foldyard.toml").write_text(BROKEN_TEAM.replace(" \x01", ""))
+
+    drift = configpin.inspect(checkout)
+    assert "only blank/comment" not in drift.summary()
+    assert "reading it as EMPTY" in drift.summary(), drift.summary()
+    assert (
+        "--- adopted/foldyard.toml  (doesn't parse: read as EMPTY)"
+        in _plain(drift.diff_rows()).splitlines()
+    )
+    for sink, shown in _three_sinks(checkout, monkeypatch).items():
+        assert "doesn't parse" in shown, (sink, shown)
+        assert "nothing the host reads would change" not in shown, sink
+
+
+def test_mains_adopted_copy_that_does_not_parse_is_no_baseline_of_nothing_new(
+    checkout, worktree, monkeypatch
+):
+    """Same gap against main: its adopted copy reads as EMPTY, so a worktree whose copy parses
+    grants what it says, however few "comment" lines differ."""
+    _old_pin(checkout, monkeypatch, {"foldyard.toml": BROKEN_TEAM})
+    (worktree.repo_root / "foldyard.toml").write_text(BROKEN_TEAM.replace(" \x01", ""))
+
+    drift = configpin.inspect(worktree)
+    base = configpin.main_baseline(drift)
+    assert base is not None and _plain(base.rows)
+    headline = configpin.first_adoption_headline(drift, base)
+    assert "grants nothing new" not in headline
+    assert "reading it as EMPTY" in headline, headline
+
+
+def test_a_file_nested_too_deep_for_the_parser_does_not_parse(checkout, monkeypatch):
+    """tomllib recurses per level: a box-written `a = [[[[…]]]]` deep enough raises
+    RecursionError, which every surface that parses the tree must take as "doesn't parse"."""
+    configpin.adopt(checkout)
+    (checkout.repo_root / "foldyard.toml").write_text(TOML + "a = " + "[" * 50000 + "]" * 50000)
+
+    assert "foldyard.toml doesn't parse" in configpin.inspect(checkout).summary()
+    for sink, shown in _three_sinks(checkout, monkeypatch).items():
+        assert "doesn't parse" in shown, sink
+    with pytest.raises(configpin.Unparseable, match="too deep"):
+        configpin.adopt(checkout)
+
+
+def test_the_launch_gate_says_adopting_was_refused_not_that_there_is_no_terminal(
+    checkout, monkeypatch
+):
+    """At a terminal, a first adoption that adopt() refuses is its own status: telling the
+    operator who just pressed Enter there is "no terminal here" sends them looking for one."""
+    (checkout.repo_root / "foldyard.toml").write_text("# all of it is \x01 a comment\n")
+    monkeypatch.setattr(configpin.config, "in_box", lambda: False)
+    monkeypatch.setattr(configpin.config, "active_worktree", lambda: "")
+    monkeypatch.setattr(devmode, "worktree_config", lambda _wt: checkout)
+    monkeypatch.setattr(configpin.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _q="": "")
+
+    with pytest.raises(SystemExit) as stopped:
+        configpin.gate("fy up")
+    assert "no terminal" not in str(stopped.value)
+    assert "refused" in str(stopped.value)
+    assert not configpin.inspect(checkout).pinned_exists
+
+
+def test_an_unchanged_local_file_that_does_not_parse_blocks_nothing(checkout, monkeypatch):
+    """Only a file the adoption CHANGES is refused: one the host already reads as empty, left
+    as it is, is read as empty after adopting too, and mustn't hold up a foldyard.toml edit."""
+    _old_pin(checkout, monkeypatch, {"foldyard.toml": TOML, "foldyard.local.toml": "x = \x01\n"})
+    (checkout.repo_root / "foldyard.toml").write_text(EDITED)
+
+    drift = configpin.inspect(checkout)
+    assert "doesn't parse" not in drift.summary()
+    configpin.adopt(checkout)
+    assert configpin.effective(checkout).toml["proxy"]["passthrough"][-1] == "evil.example"

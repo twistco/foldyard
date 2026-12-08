@@ -9,11 +9,16 @@ a box-controlled worktree), or a ``[machine].worktrees_root`` pointed somewhere 
 So the host keeps the list itself. Only ``fy worktree add`` (host-only) writes it; ``fy worktree
 remove`` drops the entry. An entry counts while its directory is still the real, non-symlinked
 path that was recorded and still holds a ``.git``. The store is keyed by the MAIN checkout's real
-path — like :func:`foldyard.configpin.pin_dir`, never by anything the config declares.
+path — like :func:`foldyard.configpin.pin_dir`, never by anything the config declares. Everything
+host-side that enumerates worktrees (the supervisor, the git heal, `fy mode`, the TUI) reads this;
+a listing of the worktrees root is only ever reported on (:func:`unregistered`).
 
-It also records each registered worktree's PORT OFFSET (:func:`offsets`), in a file beside the
-registry rather than in it: an older supervisor still running after an editable upgrade reads the
-registry as name → path and drops anything else.
+It also records each registered worktree's PORT OFFSET (:func:`offsets`, through
+``stack.worktree_offsets``), in a file beside the registry rather than in it: an older supervisor
+still running after an editable upgrade reads the registry as name → path and drops anything else.
+The box gets every offset baked in at create (``FY_WORKTREE_OFFSETS``). Should two daemons still
+want one port (a pin, ``WT_OFFSET``), the supervisor runs one and blocks the other
+(``supervisor._port_sharers``), and never reaps its own.
 
 Stdlib-only: the supervisor's reconcile tick reads it."""
 
@@ -60,6 +65,18 @@ def _load(main: Path) -> dict[str, str]:
     return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str)}
 
 
+def readable(main: Path) -> bool:
+    """Whether the registry says who is registered: there is none yet, or it reads whole. Where it
+    doesn't, :func:`names` is empty, which must not be told as "nothing is registered"."""
+    try:
+        data = json.loads(store_file(main).read_text())
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and all(isinstance(v, str) for v in data.values())
+
+
 def _save(main: Path, entries: dict[str, str]) -> None:
     path = store_file(main)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -102,6 +119,13 @@ def is_recorded(main: Path, name: str) -> bool:
     """Is there an entry for ``name`` at all — even one whose checkout is gone? (``fy worktree
     remove`` clears those too.)"""
     return name in _load(main)
+
+
+def recorded(main: Path) -> dict[str, Path]:
+    """Every entry recorded for ``main``, whatever is there now (no ``.git``, gone, swapped for a
+    link): what your computer's records place (``config.placement``), not what it may act on
+    (:func:`checkouts`)."""
+    return {name: Path(p) for name, p in _load(main).items()}
 
 
 def checkouts(main: Path) -> dict[str, Path]:

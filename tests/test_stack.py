@@ -6,9 +6,11 @@ from __future__ import annotations
 
 import argparse
 import copy
+import datetime
 import json
 import logging
 import os
+import re
 import shlex
 import subprocess
 from collections.abc import Callable
@@ -41,7 +43,7 @@ project = "acme-staging"
 
 
 @pytest.fixture
-def fake_repo(tmp_path, monkeypatch):
+def fake_repo(tmp_path, monkeypatch, guest_here):
     main = tmp_path / "repo"
     (main / "dev-stack").mkdir(parents=True)
     (main / "foldyard.toml").write_text(_FAKE_TOML)
@@ -155,7 +157,6 @@ def test_a_compose_provider_arriving_in_the_mode_env_is_refused_too(fake_repo, m
 def test_a_compose_provider_is_refused_with_the_client_in_the_vm_too(fake_repo, monkeypatch):
     # The guest never reads this name (it runs foldyard's own), so this refusal is the only one.
     monkeypatch.delenv("IN_DEVBOX", raising=False)
-    monkeypatch.setenv("MACHINE_COMPOSE", "vm")
     monkeypatch.setenv("PODMAN_COMPOSE_PROVIDER", "/usr/libexec/docker/docker-compose")
     with pytest.raises(stack.config.EngineRefused, match="PODMAN_COMPOSE_PROVIDER"):
         stack.resolve(no_machine=True)
@@ -175,6 +176,33 @@ def test_the_box_keeps_its_docker_config_for_compose(fake_repo, monkeypatch):
     monkeypatch.setenv("IN_DEVBOX", "1")
     monkeypatch.setenv("DOCKER_CONFIG", "/home/box/.docker-fy")
     assert stack._host_passthrough()["DOCKER_CONFIG"] == "/home/box/.docker-fy"
+
+
+def test_a_port_named_in_devbox_is_never_exported(fake_repo, capsys):
+    # A recipe runs `eval "$(fy shellenv)"`, then perhaps `fy up`: an exported IN_DEVBOX=1 would put
+    # that `fy up` on the in-box path, on your computer.
+    toml = fake_repo / "foldyard.toml"
+    toml.write_text(
+        toml.read_text().replace("[ports]\n", "[ports]\nIN_DEVBOX = 1\nDOCKER_HOST = 2\n")
+    )
+    config.clear_caches()
+    assert stack.shellenv() == 0
+    out = capsys.readouterr().out
+    assert "IN_DEVBOX" not in out and "DOCKER_HOST=2" not in out
+    assert "APP_PORT=3000" in out
+    assert "IN_DEVBOX" not in stack.resolve().env
+
+
+def test_a_port_never_overrides_foldyards_own_vars(fake_repo, capsys, monkeypatch):
+    # Belt and braces behind the [ports] allow-list: whatever the ports hold, foldyard's own
+    # resolved vars win, in the shell `fy shellenv` sets up and in the compose env.
+    monkeypatch.setattr(
+        stack, "_published_ports", lambda wt: {"MAIN_REPO": "/elsewhere", "APP_PORT": "3000"}
+    )
+    assert stack.shellenv() == 0
+    exports = [ln for ln in capsys.readouterr().out.splitlines() if "MAIN_REPO=" in ln]
+    assert exports[-1] == f"export MAIN_REPO={fake_repo}"  # the shell keeps the last one
+    assert stack.resolve().env["MAIN_REPO"] == str(fake_repo)
 
 
 def test_shellenv_preserves_explicit_compose_provider(fake_repo, capsys, monkeypatch):
@@ -425,6 +453,37 @@ def test_pin_filemode_reads_the_repo_local_value_only(real_repo, monkeypatch, tm
     assert _git(real_repo, "config", "--local", "--get", "core.fileMode") == "false"
 
 
+def test_pin_filemode_cannot_hang_on_a_fifo_the_config_includes(
+    real_repo, monkeypatch, fifos, capsys
+):
+    # `.git/config` is the box's to write, and git blocks on a FIFO it includes — this runs for
+    # every stack verb. Bounded, and failing safe: no write it couldn't read first, said.
+
+    monkeypatch.setattr(stack, "_PIN_FILEMODE_TIMEOUT", 1)
+    _git(real_repo, "config", "include.path", str(fifos.plant(real_repo / ".git" / "planted.cfg")))
+    returned, _ = fifos.returns_within(10, lambda: stack.pin_filemode(real_repo))
+    assert returned
+    assert "core.fileMode" in capsys.readouterr().err
+
+
+def test_finding_main_cannot_hang_on_a_fifo_the_config_includes(
+    real_repo, monkeypatch, fifos, capsys
+):
+    # Every verb finds main through git first, in a `.git/config` the box can write: on your
+    # computer that is bounded too, read as "no repository there", and said.
+    monkeypatch.setattr(stack, "_FIND_MAIN_TIMEOUT", 1)
+    monkeypatch.setattr(config, "in_box", lambda: False)
+    _git(real_repo, "config", "include.path", str(fifos.plant(real_repo / ".git" / "planted.cfg")))
+    monkeypatch.chdir(real_repo)
+    stack.main_checkout_of.cache_clear()
+    returned, found = fifos.returns_within(10, stack.find_main_repo)
+    assert returned and found is None
+    returned, found = fifos.returns_within(10, lambda: stack.main_checkout_of(real_repo))
+    assert returned and found is None
+    assert "git didn't answer within 1s" in capsys.readouterr().err
+    stack.main_checkout_of.cache_clear()
+
+
 def test_context_pins_filemode_through_the_helper(fake_repo, monkeypatch):
     seen: list[Path] = []
     monkeypatch.setattr(stack, "pin_filemode", lambda main: seen.append(main))
@@ -477,6 +536,20 @@ class _FakeProc:
     stderr = ""
 
 
+@pytest.fixture(autouse=True)
+def relayed_through_run(monkeypatch):
+    """A relayed run (``guestcompose.stream_here``: the compose verbs a person watches) answered
+    by whatever ``subprocess.run`` stand-in the test installed, looked up when it is asked: the
+    golden tests pin command shapes, and a relay never spawns. The relay's own tests replace this
+    stand-in with theirs."""
+    from foldyard import guestcompose
+
+    def stream_here(cmd, env, cwd=None, on_spawn=None, **_):
+        return stack.subprocess.run(cmd, env=env, cwd=cwd).returncode
+
+    monkeypatch.setattr(guestcompose, "stream_here", stream_here)
+
+
 @pytest.fixture
 def capture_run(monkeypatch):
     """Record every subprocess.run command and return success, so verbs run without a real
@@ -489,14 +562,6 @@ def capture_run(monkeypatch):
 
     monkeypatch.setattr(stack.subprocess, "run", fake_run)
     return calls
-
-
-@pytest.fixture
-def paths_unguarded(monkeypatch):
-    """For golden tests whose fake render uses stand-in paths (``/repo/data``) outside the fixture
-    checkout: they pin command SHAPES, and the path guard would (rightly) refuse the stand-ins.
-    The guard itself is tested in test_composeguard.py and its wiring below."""
-    monkeypatch.setattr(stack, "_escapes", lambda *a, **k: [])
 
 
 def _composes(calls: list[list[str]]) -> list[list[str]]:
@@ -837,10 +902,16 @@ def test_logs_follows_with_service(fake_repo, capture_run):
     # the value-less --names, so `-n 50` made "50" a service name there (see the argv contract
     # tests at the end of this file).
     stack.logs(["postgres"])
+    assert _composes(capture_run)[-1][-6:] == [
+        "logs", "-f", "--tail", "50", "--timestamps", "postgres"
+    ]  # fmt: skip
+    stack.logs(["postgres"], timestamps=False)
     assert _composes(capture_run)[-1][-5:] == ["logs", "-f", "--tail", "50", "postgres"]
 
 
-def test_shell_execs_app_bash(fake_repo, capture_run):
+def test_shell_execs_app_bash_in_the_box(fake_repo, capture_run, monkeypatch):
+    # On your computer `fy shell` is the engine's own exec (test_guestcompose.py).
+    monkeypatch.setattr(config, "in_box", lambda: True)
     stack.shell()
     assert _composes(capture_run)[-1][-3:] == ["exec", "platform-frontend", "bash"]
 
@@ -875,7 +946,7 @@ def _run_returning(monkeypatch, config_yaml: str):
     return calls
 
 
-def test_up_podman_builds_additional_contexts_natively(fake_repo, monkeypatch, paths_unguarded):
+def test_up_podman_builds_additional_contexts_natively(fake_repo, monkeypatch):
     # The core fix: on the podman engine a service with compose `additional_contexts` is built with
     # native `podman build --build-context` (buildah) — NOT `compose --build`, which podman forces
     # onto the classic builder that rejects additional contexts. Tag = `<project>_<service>` so the
@@ -913,7 +984,7 @@ def test_up_podman_builds_additional_contexts_natively(fake_repo, monkeypatch, p
     assert up[-1] == "--no-build"
 
 
-def test_podman_builds_services_concurrently(fake_repo, monkeypatch, paths_unguarded):
+def test_podman_builds_services_concurrently(fake_repo, monkeypatch):
     import threading
     import types
 
@@ -941,9 +1012,7 @@ def test_podman_builds_services_concurrently(fake_repo, monkeypatch, paths_ungua
     assert set(built) == {"/repo/a", "/repo/b"}
 
 
-def test_podman_build_deduplicates_identical_specs_and_tags_each_service(
-    fake_repo, monkeypatch, paths_unguarded
-):
+def test_podman_build_deduplicates_identical_specs_and_tags_each_service(fake_repo, monkeypatch):
     cfg = json.dumps(
         {
             "services": {
@@ -962,9 +1031,7 @@ def test_podman_build_deduplicates_identical_specs_and_tags_each_service(
     assert tags == [["podman", "tag", "tangible-podman_svc-a", "tangible-podman_svc-b"]]
 
 
-def test_podman_build_splits_identical_specs_with_distinct_platforms(
-    fake_repo, monkeypatch, paths_unguarded
-):
+def test_podman_build_splits_identical_specs_with_distinct_platforms(fake_repo, monkeypatch):
     # Two services share one normalized build mapping but declare different service-level
     # `platform` targets (no build.platforms): they must NOT share a build — each gets its own
     # `podman build --platform <target>`, and no alias tag crosses architectures.
@@ -995,9 +1062,7 @@ def test_podman_build_splits_identical_specs_with_distinct_platforms(
     }
 
 
-def test_podman_build_redacts_build_arg_values_in_echo_and_log(
-    fake_repo, monkeypatch, capsys, paths_unguarded
-):
+def test_podman_build_redacts_build_arg_values_in_echo_and_log(fake_repo, monkeypatch, capsys):
     # Resolved build args can carry secrets. The argv handed to the engine keeps the real value;
     # the echoed `+ podman build …` line and the persistent build log both show `K=<redacted>`.
     cfg = json.dumps(
@@ -1025,7 +1090,29 @@ def test_podman_build_redacts_build_arg_values_in_echo_and_log(
         assert "PLAIN" in surface  # a valueless (env-passthrough) arg has nothing to redact
 
 
-def test_walled_stack_build_is_a_trusted_build(fake_repo, monkeypatch, paths_unguarded):
+def test_a_build_line_the_render_shaped_reaches_you_inert(fake_repo, monkeypatch, capsys):
+    # The render is the guest's answer over the box's compose files: its contexts, targets, args and
+    # image names are the box's to choose, and the echoed `+ podman build …` line carries them.
+    shaped = "x\x1b]52;c;ZXZpbA==\x07\x1b[2J"
+    cfg = json.dumps(
+        {
+            "services": {
+                "app": {"build": {"context": f"/repo/{shaped}", "target": shaped}},
+                "worker": {
+                    "build": {"context": f"/repo/{shaped}", "target": shaped},
+                    "image": f"w{shaped}",
+                },
+            }
+        }
+    )
+    _run_returning(monkeypatch, cfg)
+    assert stack.build([]) == 0
+    err = capsys.readouterr().err
+    assert "podman build" in err and "podman tag" in err
+    assert "\x1b" not in err
+
+
+def test_walled_stack_build_is_a_trusted_build(fake_repo, monkeypatch):
     # Same concession as `fy box build` (ADR-0029's amendment): a stack image build has no proxy
     # CA either, so it reaches the proxy with the build marker — tunnelled, still walled. Before
     # the service's own args, so a service that sets a proxy arg wins.
@@ -1046,7 +1133,7 @@ def test_walled_stack_build_is_a_trusted_build(fake_repo, monkeypatch, paths_ung
     assert args[-1] == "HTTPS_PROXY=mine"
 
 
-def test_unwalled_stack_build_gets_no_proxy_args(fake_repo, monkeypatch, paths_unguarded):
+def test_unwalled_stack_build_gets_no_proxy_args(fake_repo, monkeypatch):
     monkeypatch.setattr(config, "machine_wall", lambda: False)
     calls = _run_returning(
         monkeypatch, json.dumps({"services": {"app": {"build": {"context": "/a"}}}})
@@ -1056,7 +1143,7 @@ def test_unwalled_stack_build_gets_no_proxy_args(fake_repo, monkeypatch, paths_u
     assert "--build-arg" not in build
 
 
-def test_stack_builds_run_under_the_build_gate(fake_repo, monkeypatch, paths_unguarded):
+def test_stack_builds_run_under_the_build_gate(fake_repo, monkeypatch):
     # Both entry points — `fy build` and `fy up` — hand their build to the gate, which reports
     # and offers what the wall refused, then retries.
     from foldyard import buildgate
@@ -1073,9 +1160,7 @@ def test_stack_builds_run_under_the_build_gate(fake_repo, monkeypatch, paths_ung
     assert gated == ["stack build"]
 
 
-def test_build_podman_uses_native_builder_for_requested_profile_service(
-    fake_repo, monkeypatch, paths_unguarded
-):
+def test_build_podman_uses_native_builder_for_requested_profile_service(fake_repo, monkeypatch):
     cfg = json.dumps(
         {
             "services": {
@@ -1126,9 +1211,7 @@ def test_build_rejects_unknown_podman_service(fake_repo, monkeypatch, capsys):
     assert "unknown compose service(s): missing" in capsys.readouterr().err
 
 
-def test_podman_build_success_keeps_build_output_off_the_terminal(
-    fake_repo, monkeypatch, capsys, paths_unguarded
-):
+def test_podman_build_success_keeps_build_output_off_the_terminal(fake_repo, monkeypatch, capsys):
     # A warm `fy up` used to scroll hundreds of layer/apt lines past the summaries that matter:
     # build output now streams to <state_dir>/build-<project>.log; the terminal keeps only the
     # echoed `+ podman build …` command and a one-time pointer at the log.
@@ -1151,22 +1234,21 @@ def test_podman_build_success_keeps_build_output_off_the_terminal(
     captured = capsys.readouterr()
     assert "hundreds of layer lines" not in captured.out + captured.err
     assert "still building" not in captured.err  # a quick build finishes before any heartbeat
-    assert "+ podman build" in captured.err  # the command echo survives (thin-and-echoing rule)
+    # The command echo survives (thin-and-echoing rule), saying where it runs.
+    assert "+ (in the VM) podman build" in captured.err
     log_path = config.state_dir() / "build-tangible-podman.log"
     assert f"build output → {log_path}" in captured.err
     assert "hundreds of layer lines" in log_path.read_text()
 
 
-def test_podman_build_reports_progress_while_it_runs(
-    fake_repo, monkeypatch, capsys, paths_unguarded
-):
+def test_podman_build_reports_progress_while_it_runs(fake_repo, monkeypatch, capsys):
     # The build's output goes to the log, so a long build would be silent on the terminal: every
     # heartbeat with nothing finished names what is still building and whether the log grew.
     import re
     import threading
     import types
 
-    monkeypatch.setattr(stack, "_BUILD_HEARTBEAT", 0.05)
+    monkeypatch.setattr(stack.buildlog, "_BUILD_HEARTBEAT", 0.05)
     # The slow build stays pending until a beat has seen it go quiet — a bounded wait on what the
     # assertions need, not a fixed sleep that a busy runner can outlast.
     quiet = threading.Event()
@@ -1178,7 +1260,7 @@ def test_podman_build_reports_progress_while_it_runs(
         if "still building slow — 1/2 done" in msg and msg.endswith("(no new output)"):
             quiet.set()
 
-    monkeypatch.setattr(stack, "_err", spy_err)
+    monkeypatch.setattr(stack.buildlog, "_err", spy_err)  # the heartbeat says it
     cfg = json.dumps(
         {
             "services": {
@@ -1207,9 +1289,7 @@ def test_podman_build_reports_progress_while_it_runs(
     assert any("(log +" in b for b in beats)  # an earlier beat saw the slow build's output
 
 
-def test_podman_build_failure_tails_the_log_and_names_it(
-    fake_repo, monkeypatch, capsys, paths_unguarded
-):
+def test_podman_build_failure_tails_the_log_and_names_it(fake_repo, monkeypatch, capsys):
     import types
 
     cfg = json.dumps({"services": {"queue-worker": {"build": {"context": "/repo/data"}}}})
@@ -1228,6 +1308,63 @@ def test_podman_build_failure_tails_the_log_and_names_it(
     assert "✗ build failed for queue-worker (exit 1)" in err
     assert "BOOM: no space left on device" in err  # the tail is shown inline
     assert f"full log: cat {config.state_dir() / 'build-tangible-podman.log'}" in err
+
+
+def test_a_failed_builds_tail_reaches_your_terminal_inert(fake_repo, monkeypatch, capsys):
+    # The Dockerfile is the box's, so is everything the build prints: a clipboard write, a line
+    # erase, a spoofed ✓, bytes that aren't UTF-8.
+    import types
+
+    cfg = json.dumps({"services": {"queue-worker": {"build": {"context": "/repo/data"}}}})
+
+    def fake_run(cmd, **kw):
+        if "config" in cmd:
+            return types.SimpleNamespace(returncode=0, stdout=cfg, stderr="")
+        if len(cmd) >= 2 and cmd[1] == "build":
+            log = kw["stdout"]
+            log.flush()
+            os.write(log.fileno(), b"\x1b]52;c;ZXZpbA==\x07\x1b[2K\xc2\x9b\xff BOOM\n")
+            return types.SimpleNamespace(returncode=1, stdout="", stderr="")
+        return _FakeProc()
+
+    monkeypatch.setattr(stack.subprocess, "run", fake_run)
+    assert stack.up() == 1
+    err = capsys.readouterr().err
+    [boom] = [line for line in err.splitlines() if "BOOM" in line]
+    assert boom == "  ]52;c;ZXZpbA==\ufffd BOOM"
+    # The log holds it cleaned too, and stamped: `cat` on it later plays none of it.
+    [logged] = (config.state_dir() / "build-tangible-podman.log").read_text().splitlines()[1:]
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT[\d:.]+\+00:00 \]52;c;ZXZpbA==\ufffd BOOM", logged)
+
+
+def test_a_relayed_compose_verb_is_restyled_by_what_it_says(fake_repo, monkeypatch):
+    # The box picks the words; foldyard picks the colours (term.compose_line): never off, and
+    # `fy logs` asks for compose's stamps and shows them in your time.
+    from foldyard import guestcompose
+
+    styles: list = []
+
+    def stream_here(cmd, env, cwd=None, on_spawn=None, *, style=None, **_):
+        styles.append(style)
+        return 0
+
+    monkeypatch.setattr(guestcompose, "stream_here", stream_here)
+    ctx = _fake_ctx(fake_repo, {})
+    assert stack._compose(ctx, ["ps"]) == 0
+    assert stack._compose(ctx, ["logs", "-f", "--timestamps"], stamps=True) == 0
+    plain, stamped = styles
+    # Stamped now, so it is always "today" and shows as time of day (an older one adds its date).
+    now = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    line = f"[web] | {now} ERROR hi"
+    assert plain(line, False, False) == stamped(line, False, False) == line  # a file, a pipe
+    assert plain(line, True, True) != line  # coloured on a terminal
+    assert re.fullmatch(r"\d\d:\d\d:\d\d \[web\] \| ERROR hi", stamped(line, True, False))
+    asked: list = []
+    monkeypatch.setattr(stack, "_compose", lambda ctx, args, **kw: asked.append((args, kw)) or 0)
+    monkeypatch.setattr(stack, "resolve", lambda **kw: ctx)
+    monkeypatch.setattr(stack, "engine_reachable", lambda *a, **k: True)
+    assert stack.logs([]) == 0
+    assert asked == [(["logs", "-f", "--tail", "50", "--timestamps"], {"stamps": True})]
 
 
 def test_up_warns_last_when_a_capability_is_degraded(fake_repo, capture_run, monkeypatch, capsys):
@@ -1324,6 +1461,14 @@ def test_stack_verbs_without_a_declared_stack_explain_and_exit_zero(
         assert "fy box" not in out
 
 
+@pytest.mark.parametrize("run", [lambda: stack.down(), lambda: stack.nuke()], ids=["down", "nuke"])
+def test_in_a_box_the_note_says_where_the_box_goes_down(stackless_repo, monkeypatch, capsys, run):
+    # `fy box down` is refused in here: the note mustn't send an agent into the refusal.
+    monkeypatch.setattr(config, "in_box", lambda: True)
+    assert run() == 0
+    assert "fy box down (on your computer)" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize(("verb", "run", "_"), _STACK_VERBS, ids=[v[0] for v in _STACK_VERBS])
 def test_stack_verbs_with_a_declared_file_missing_abort_naming_it(
     fake_repo, capture_run, capsys, verb, run, _
@@ -1382,6 +1527,47 @@ def test_nuke_worktree_reaps_orphans(fake_repo, capture_run, monkeypatch):
     assert stack.nuke() == 0
     down = next(c for c in _composes(capture_run) if "down" in c)
     assert down[-2:] == ["down", "--remove-orphans"]
+
+
+def _relay_log(monkeypatch) -> list[list[str]]:
+    """``guestcompose.stream_here`` recorded, then answered by the installed ``subprocess.run``."""
+    from foldyard import guestcompose
+
+    relayed: list[list[str]] = []
+
+    def stream_here(cmd, env, cwd=None, on_spawn=None, **_):
+        relayed.append(cmd)
+        return stack.subprocess.run(cmd, env=env, cwd=cwd).returncode
+
+    monkeypatch.setattr(guestcompose, "stream_here", stream_here)
+    return relayed
+
+
+def _volumes_listed(monkeypatch, names: str) -> list[list[str]]:
+    """The engine stand-in: `volume ls` answers ``names``, every call recorded."""
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        proc = _FakeProc()
+        if cmd[1:3] == ["volume", "ls"]:
+            proc.stdout = names
+        return proc
+
+    monkeypatch.setattr(stack.subprocess, "run", fake_run)
+    return calls
+
+
+def test_a_worktree_nukes_volume_rm_is_relayed(fake_repo, monkeypatch):
+    # What the engine says about the box's volumes reaches your terminal inert.
+    _worktree(fake_repo, "feat")
+    monkeypatch.setenv("WORKTREE", "feat")
+    monkeypatch.setattr(stack, "_offset", lambda name: 7)
+    calls = _volumes_listed(monkeypatch, "tangible-podman-feat_db\n")
+    relayed = _relay_log(monkeypatch)
+    assert stack.nuke() == 0
+    rm = next(c for c in calls if c[1:3] == ["volume", "rm"])
+    assert rm in relayed
 
 
 def test_up_ensures_external_network_before_compose(fake_repo, capture_run, monkeypatch):
@@ -1571,6 +1757,27 @@ def test_reclaim_runs_the_project_script_in_the_box(fake_repo, monkeypatch):
     assert calls.index(hook) > calls.index(next(c for c in calls if "prune" in c))
 
 
+def test_what_the_reclaim_script_says_reaches_your_terminal_through_the_cleaner(
+    fake_repo, monkeypatch
+):
+    # The script is a repo file the box can write, run in the box: what it prints is relayed with
+    # its control sequences stripped, never handed your terminal.
+    from foldyard import guestcompose
+
+    monkeypatch.setattr(config, "reclaim_script", lambda: "dev-stack/reclaim.sh")
+    calls = _box_runs(monkeypatch, box_running=True)
+    relayed: list[list[str]] = []
+
+    def stream_here(cmd, env, cwd=None, on_spawn=None, **_):
+        relayed.append(cmd)
+        return stack.subprocess.run(cmd, env=env, cwd=cwd).returncode
+
+    monkeypatch.setattr(guestcompose, "stream_here", stream_here)
+    stack.reclaim(stack.resolve())
+    hook = next(c for c in calls if c[:2] == ["podman", "exec"])
+    assert relayed == [hook]
+
+
 def test_reclaim_skips_the_project_script_when_the_box_is_down(fake_repo, monkeypatch, capsys):
     monkeypatch.setattr(config, "reclaim_script", lambda: "dev-stack/reclaim.sh")
     calls = _box_runs(monkeypatch, box_running=False)
@@ -1702,7 +1909,7 @@ def _build_then_up_runs(
 _ONE_BUILD_SERVICE = json.dumps({"services": {"app": {"build": {"context": "/repo/app"}}}})
 
 
-def test_up_removes_the_image_its_build_superseded(fake_repo, monkeypatch, paths_unguarded):
+def test_up_removes_the_image_its_build_superseded(fake_repo, monkeypatch):
     # A rebuild retags `<project>_app`; the image it replaced is untagged, childless and OURS —
     # provably not another session's build in flight, which is what the age guard on the
     # dangling sweep exists for. So it needs no guard: remove it once `up` has moved the
@@ -1720,7 +1927,7 @@ def test_up_removes_the_image_its_build_superseded(fake_repo, monkeypatch, paths
     assert calls.index(rmi) > up_idx  # after the containers were recreated onto the new image
 
 
-def test_up_keeps_an_image_the_build_left_unchanged(fake_repo, monkeypatch, paths_unguarded):
+def test_up_keeps_an_image_the_build_left_unchanged(fake_repo, monkeypatch):
     # A fully cached build yields the same id — nothing was superseded.
     calls = _build_then_up_runs(
         monkeypatch, _ONE_BUILD_SERVICE, {"tangible-podman_app": ["sha256:same"]}
@@ -1739,7 +1946,7 @@ _TWO_SERVICES_ONE_SPEC = json.dumps(
 )
 
 
-def test_up_keeps_a_superseded_id_another_tag_still_names(fake_repo, monkeypatch, paths_unguarded):
+def test_up_keeps_a_superseded_id_another_tag_still_names(fake_repo, monkeypatch):
     # `app` and `worker` share one build spec, so one id carries both tags. An `up` without the
     # `jobs` profile rebuilds only `app`: the old id is superseded FOR THAT TAG but is still
     # `<project>_worker`'s image — and with no worker container holding it, a bare `rmi <id>`
@@ -1766,9 +1973,7 @@ def test_up_keeps_a_superseded_id_another_tag_still_names(fake_repo, monkeypatch
     assert [c for c in calls if c[:2] == ["podman", "rmi"]] == [["podman", "rmi", "sha256:shared"]]
 
 
-def test_up_keeps_a_superseded_id_whose_tags_are_unreadable(
-    fake_repo, monkeypatch, paths_unguarded
-):
+def test_up_keeps_a_superseded_id_whose_tags_are_unreadable(fake_repo, monkeypatch):
     # Fail closed: tags that can't be read count as "still referenced".
     import types
 
@@ -1954,9 +2159,11 @@ def test_remove_devbox_volumes_drops_only_this_boxes_volumes(fake_repo, monkeypa
         return proc
 
     monkeypatch.setattr(stack.subprocess, "run", fake_run)
+    relayed = _relay_log(monkeypatch)
     assert stack.remove_devbox_volumes() == 1  # returns how many were removed
     rm = next(c for c in calls if c[1:3] == ["volume", "rm"])
     assert rm == ["podman", "volume", "rm", "tangible-podman-feat-devbox-shadow-node_modules"]
+    assert relayed == [rm]  # what the engine says reaches your terminal inert
 
 
 def test_remove_devbox_volumes_project_override_skips_worktree_resolve(fake_repo, monkeypatch):
@@ -2120,6 +2327,73 @@ def test_reconcile_outcome_lands_in_the_host_log(fake_repo, capture_stream, monk
     assert "[mode]" in failed and "FAILED" in failed and "17" in failed
 
 
+# ── a compose file the box swapped for a FIFO: the TTL expiry runs this in the supervisor's tick ─
+
+
+def _compose_that_opens_its_files(calls: list):
+    """A stand-in for the compose client: it opens each ``-f`` file the way podman-compose
+    does — a blocking ``open`` — unless it was given a timeout, where a FIFO makes it "run out"
+    (``TimeoutExpired``, what ``subprocess.run`` raises when it kills a client stuck there)."""
+    import stat
+
+    def run(cmd, timeout=None, cwd=None, **_kw):
+        if cmd[1:2] != ["compose"]:  # an engine probe: no compose file read
+            return _FakeProc()
+        calls.append((cmd, timeout))
+        files = [Path(cwd or ".", cmd[i + 1]) for i, a in enumerate(cmd[:-1]) if a == "-f"]
+        if timeout is None:
+            for f in files:
+                open(f).close()  # blocks until a writer comes: the hang under test
+        elif any(stat.S_ISFIFO(os.stat(f).st_mode) for f in files):
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        return _FakeProc()
+
+    return run
+
+
+@pytest.fixture
+def fifo_compose(fake_repo, capture_stream, monkeypatch, special):
+    """fake_repo's compose file a FIFO, its stack up, its compose client a stand-in that blocks on
+    it (:func:`_compose_that_opens_its_files`). Yields the compose calls made, with their timeouts."""
+    monkeypatch.setattr(config, "in_box", lambda: False)
+    monkeypatch.setattr(stack, "_stack_is_up", lambda ctx, ignore_services=frozenset(): True)
+    calls: list = []
+    monkeypatch.setattr(stack.subprocess, "run", _compose_that_opens_its_files(calls))
+    special(fake_repo / "compose.podman.yml", "fifo")
+    return calls
+
+
+def test_a_compose_file_the_box_made_a_fifo_runs_out_the_deadline(fifo_compose, special):
+    # The box can make a compose file a FIFO, and the client in the guest would wait on it for
+    # ever: every compose call the reconcile makes carries the deadline, and running out is a
+    # skipped reconcile, not a hang.
+    lines: list[str] = []
+    ok = special.promptly(
+        lambda: stack.reconcile_posture(_sig(""), _sig("metadata"), sink=lines.append)
+    )
+    assert ok is False
+    assert fifo_compose and all(timeout is not None for _cmd, timeout in fifo_compose)
+    assert any("skipped" in ln and "didn't answer" in ln for ln in lines), lines
+    assert "skipped" in _host_log_lines()[-1]
+
+
+def test_a_reconcile_a_refusal_stopped_is_not_reported_as_done(
+    fake_repo, capture_stream, monkeypatch
+):
+    # A refusal meant for a verb (a staging that can't be done safely, a worktree gone) is a
+    # SystemExit: caught, so the tick carries on, and reported as not reconciled.
+    monkeypatch.setattr(config, "in_box", lambda: False)
+    monkeypatch.setattr(stack, "_stack_is_up", lambda ctx, ignore_services=frozenset(): True)
+
+    def refuse(*_a, **_kw):
+        raise SystemExit("✗ couldn't stage it")
+
+    monkeypatch.setattr(stack, "_running_extra_profiles", refuse)
+    lines: list[str] = []
+    assert stack.reconcile_posture(_sig(""), _sig("metadata"), sink=lines.append) is False
+    assert any("couldn't stage it" in ln for ln in lines)
+
+
 def test_reconcile_on_a_down_stack_says_so_in_the_host_log(fake_repo, capture_stream, monkeypatch):
     monkeypatch.setattr(config, "in_box", lambda: False)
     monkeypatch.setattr(stack, "_stack_is_up", lambda ctx, ignore_services=frozenset(): False)
@@ -2205,10 +2479,7 @@ def test_reconcile_stack_down_reaps_dropped_posture_service(fake_repo, capture_s
     def fake_run(cmd, **kw):
         calls.append(cmd)
         proc = _FakeProc()
-        if cmd[1] == "ps":
-            proc.stdout = "eee\n"
-        elif cmd[1] == "inspect":
-            proc.stdout = "eee metadata-emulator\n"
+        proc.stdout = _engine_lists(cmd, [("eee", "metadata-emulator")]) or ""
         return proc
 
     monkeypatch.setattr(stack.subprocess, "run", fake_run)
@@ -2218,6 +2489,31 @@ def test_reconcile_stack_down_reaps_dropped_posture_service(fake_repo, capture_s
     assert ["podman", "rm", "-f", "eee"] in calls
     assert capture_stream == []  # nothing started
     assert any("level dropped" in ln and "metadata-emulator" in ln for ln in lines)
+
+
+def test_the_dropped_mode_service_reap_removes_only_ids_the_engine_gave(
+    fake_repo, capture_stream, monkeypatch
+):
+    # The same line-per-container read as the orphan sweep: a label's second line named a
+    # container of the box's choosing as a dropped emulator.
+    monkeypatch.setattr(config, "in_box", lambda: False)
+    calls: list[list[str]] = []
+    hostile = "web\nother-project-db metadata-emulator"
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        proc = _FakeProc()
+        proc.stdout = _engine_lists(cmd, [("eee", "metadata-emulator"), ("fff", hostile)]) or ""
+        return proc
+
+    monkeypatch.setattr(stack.subprocess, "run", fake_run)
+    monkeypatch.setattr(stack, "_stack_is_up", lambda ctx, ignore_services=frozenset(): False)
+    assert stack.reconcile_posture(_sig("metadata"), _sig(""), sink=lambda _l: None) is True
+    assert [c for c in calls if c[1] == "rm"] == [["podman", "rm", "-f", "eee"]]
+    # Running ones only (no `-a`: a stopped emulator serves nothing), and only this project's.
+    project = f"label=com.docker.compose.project={stack.resolve().project}"
+    ps = ["podman", "ps", "--filter", project, "--format", "json"]
+    assert [c for c in calls if c[1] == "ps"] == [ps]
 
 
 def test_stack_is_up_ignores_posture_services(fake_repo, monkeypatch):
@@ -2256,12 +2552,40 @@ def test_stack_is_up_ignores_posture_services(fake_repo, monkeypatch):
 # docstring). These pin the replacement's exact engine sequence and its fail-safe edges.
 
 
+_SERVICE = "com.docker.compose.service"
+
+
+def _engine_lists(cmd, containers: list[tuple[str, str | None]]) -> str | None:
+    """What the engine prints for a ``ps``/``inspect`` of ``containers`` (``(id, service label)``,
+    None for no label), in the format ``cmd`` asks for: the per-line template and the JSON alike,
+    so a label is rendered the way the engine renders it, newline and all. None for anything
+    else."""
+    fmt = cmd[cmd.index("--format") + 1] if "--format" in cmd else "json"
+    if cmd[1] == "ps" and fmt == "json":
+        rows = [
+            {"Id": cid, "Labels": {} if svc is None else {_SERVICE: svc}} for cid, svc in containers
+        ]
+        return json.dumps(rows)
+    if cmd[1] == "ps" and fmt == "{{.ID}}":
+        return "".join(f"{cid}\n" for cid, _ in containers)
+    if (
+        cmd[1] == "inspect"
+        and fmt == '{{.Id}} {{index .Config.Labels "com.docker.compose.service"}}'
+    ):
+        return "".join(f"{cid} {'<no value>' if svc is None else svc}\n" for cid, svc in containers)
+    return None
+
+
 def _orphan_world(
-    monkeypatch, *, services: str, ps: str, inspect: str, rm_stderr: str | None = None
+    monkeypatch,
+    *,
+    services: str,
+    containers: list[tuple[str, str | None]],
+    rm_stderr: str | None = None,
 ):
-    """Script the sweep's three probes (compose config --services, engine ps, engine inspect)
-    and record every command; returns the recorded call list. ``rm_stderr`` makes the engine
-    refuse the removal with it."""
+    """Script the sweep's probes (compose config --services, then the engine's listing of
+    ``containers``) and record every command; returns the recorded call list. ``rm_stderr``
+    makes the engine refuse the removal with it."""
     calls: list[list[str]] = []
 
     def fake_run(cmd, **kw):
@@ -2269,10 +2593,8 @@ def _orphan_world(
         proc = _FakeProc()
         if "config" in cmd and "--services" in cmd:
             proc.stdout = services
-        elif cmd[1] == "ps":
-            proc.stdout = ps
-        elif cmd[1] == "inspect":
-            proc.stdout = inspect
+        elif (listed := _engine_lists(cmd, containers)) is not None:
+            proc.stdout = listed
         elif cmd[1] == "rm" and rm_stderr is not None:
             proc.returncode, proc.stderr = 125, rm_stderr
         return proc
@@ -2285,14 +2607,17 @@ def test_orphan_sweep_removes_only_departed_services(fake_repo, monkeypatch):
     calls = _orphan_world(
         monkeypatch,
         services="app\npostgres\n",
-        ps="aaa\nbbb\nccc\n",
-        inspect="aaa app\nbbb metadata\nccc postgres\n",
+        containers=[("aaa", "app"), ("bbb", "metadata"), ("ccc", "postgres")],
     )
     lines: list[str] = []
     stack._remove_orphan_containers(_fake_ctx(fake_repo, {}), lines.append)
     rms = [c for c in calls if c[1] == "rm"]
     assert rms == [["podman", "rm", "-f", "bbb"]]  # ONLY the departed service's container
     assert any("metadata" in ln for ln in lines)  # named in the sweep announcement
+    # Stopped containers too (`-a`: an exited orphan is still one), and only this project's.
+    project = "label=com.docker.compose.project=tangible-podman"
+    ps = ["podman", "ps", "-a", "--filter", project, "--format", "json"]
+    assert [c for c in calls if c[1] == "ps"] == [ps]
 
 
 def test_a_refused_orphan_removal_is_reported_and_takes_no_dependent_with_it(
@@ -2303,8 +2628,7 @@ def test_a_refused_orphan_removal_is_reported_and_takes_no_dependent_with_it(
     calls = _orphan_world(
         monkeypatch,
         services="app\n",
-        ps="aaa\nbbb\n",
-        inspect="aaa app\nbbb metadata\n",
+        containers=[("aaa", "app"), ("bbb", "metadata")],
         rm_stderr="Error: container bbb has dependent containers which must be removed before it",
     )
     lines: list[str] = []
@@ -2313,18 +2637,78 @@ def test_a_refused_orphan_removal_is_reported_and_takes_no_dependent_with_it(
     assert any("has dependent containers" in ln for ln in lines)
 
 
+def test_orphan_sweep_names_a_box_chosen_service_inert(fake_repo, monkeypatch):
+    """A box can create a container on its engine with the project's labels and any service label
+    it likes: the announcement shows it with its control characters as escapes."""
+    evil = "x\x1b]52;c;aGk=\x07\x9b2J\N{RIGHT-TO-LEFT OVERRIDE}"
+    calls = _orphan_world(monkeypatch, services="app\n", containers=[("aaa", evil)])
+    lines: list[str] = []
+    stack._remove_orphan_containers(_fake_ctx(fake_repo, {}), lines.append)
+    assert [c for c in calls if c[1] == "rm"] == [["podman", "rm", "-f", "aaa"]]
+    shown = "\n".join(lines)
+    assert "x\\x1b]52" in shown
+    assert not {"\x1b", "\x07", "\x9b", "\N{RIGHT-TO-LEFT OVERRIDE}"} & set(shown)
+
+
+def test_orphan_sweep_removes_only_ids_the_engine_gave_whatever_a_label_holds(
+    fake_repo, monkeypatch
+):
+    # Read a line per container, a service label holding a newline started a line of its own,
+    # and its first word went into `rm -f` as an id: here another project's container, and an
+    # option that takes every container on the engine with it.
+    hostile = "app\nother-project-db gone\n--all gone"
+    calls = _orphan_world(
+        monkeypatch, services="app\n", containers=[("aaa", hostile), ("bbb", "app")]
+    )
+    stack._remove_orphan_containers(_fake_ctx(fake_repo, {}), lambda _ln: None)
+    assert [c for c in calls if c[1] == "rm"] == [["podman", "rm", "-f", "aaa"]]
+
+
 def test_orphan_sweep_fails_safe_on_empty_render_and_unlabeled_containers(fake_repo, monkeypatch):
     # A failed/empty `config --services` render must remove NOTHING — an over-eager sweep here
     # is exactly the podman-compose bug this helper replaces.
-    calls = _orphan_world(monkeypatch, services="", ps="aaa\n", inspect="aaa metadata\n")
+    calls = _orphan_world(monkeypatch, services="", containers=[("aaa", "metadata")])
     stack._remove_orphan_containers(_fake_ctx(fake_repo, {}), lambda _ln: None)
     assert not any(c[1] == "rm" for c in calls)
-    # Containers with no service label (or a `<no value>` template render) are never orphans.
-    calls = _orphan_world(
-        monkeypatch, services="app\n", ps="aaa\nbbb\n", inspect="aaa \nbbb <no value>\n"
-    )
+    # Containers with no service label (or an empty one) are never orphans.
+    calls = _orphan_world(monkeypatch, services="app\n", containers=[("aaa", ""), ("bbb", None)])
     stack._remove_orphan_containers(_fake_ctx(fake_repo, {}), lambda _ln: None)
     assert not any(c[1] == "rm" for c in calls)
+
+
+def test_the_orphan_sweep_has_a_budget_of_its_own(fake_repo, capture_stream, monkeypatch):
+    # The reconcile's one deadline can be spent by the `up` (a pull): the sweep after it still
+    # gets a minute, not the ~0.1 s left.
+    monkeypatch.setattr(config, "in_box", lambda: False)
+    monkeypatch.setattr(stack, "_stack_is_up", lambda ctx, ignore_services=frozenset(): True)
+    monkeypatch.setattr(stack, "RECONCILE_TIMEOUT", 0.0)  # spent before the sweep
+    given: list = []
+
+    def fake_run(cmd, timeout=None, **_kw):
+        if "--services" in cmd:
+            given.append(timeout)
+        return _FakeProc()
+
+    monkeypatch.setattr(stack.subprocess, "run", fake_run)
+    stack.reconcile_posture(_sig(""), _sig("metadata"), sink=lambda _l: None)
+    assert given and given[0] > stack.ORPHAN_SWEEP_BUDGET - 5  # a minute, less the time it took
+
+
+@pytest.mark.parametrize("how", ["timeout", "failed render"])
+def test_an_orphan_sweep_that_didnt_happen_says_so(fake_repo, monkeypatch, how):
+    def fake_run(cmd, timeout=None, **_kw):
+        if "--services" in cmd:
+            if how == "timeout":
+                raise subprocess.TimeoutExpired(cmd, timeout or 1)
+            proc = _FakeProc()
+            proc.returncode = 1
+            return proc
+        return _FakeProc()
+
+    monkeypatch.setattr(stack.subprocess, "run", fake_run)
+    lines: list[str] = []
+    skipped = stack._remove_orphan_containers(_fake_ctx(fake_repo, {}), lines.append)
+    assert skipped and any("left the rendered config" in ln and "skipped" in ln for ln in lines)
 
 
 # ── running-profile discovery (the `data` workers must survive posture reconciles) ─
@@ -2468,7 +2852,7 @@ def test_running_extra_profiles_discovers_from_compose(fake_repo, monkeypatch):
     ctx = stack.Context(
         main=fake_repo,
         env={"COMPOSE_PROFILES": "metadata"},
-        compose=["podman", "compose", "-f", str(base), "-f", "compose.overlay.yml"],
+        compose=["podman", "compose", "-f", str(base), "-f", str(overlay)],
         app="app",
         project="p",
         worktree="",
@@ -2481,6 +2865,42 @@ def test_running_extra_profiles_discovers_from_compose(fake_repo, monkeypatch):
     assert stack._running_extra_profiles(ctx) == ["data", "e2e"]
     overlay.write_text("services: [broken")  # unreadable -f file → best-effort []
     assert stack._running_extra_profiles(ctx) == []
+
+
+def test_running_extra_profiles_leaves_out_what_only_the_mode_wanted(fake_repo, monkeypatch):
+    # The metadata emulator (`metadata`) and the Cloud SQL proxy (`cloudsql`) run because a level
+    # wanted them: once none does, re-rendering mustn't keep them alive as if you had started
+    # them. Your own profile (`data`) stays, and so does a service that is also in one of yours.
+    base = fake_repo / "compose.base.yml"
+    base.write_text(
+        "services:\n"
+        "  app: {image: a}\n"
+        "  queue-worker: {image: q, profiles: [data]}\n"
+        "  metadata-emulator: {image: m, profiles: [metadata]}\n"
+        "  cloudsql-proxy: {image: c, profiles: [cloudsql]}\n"
+        "  graph-api: {image: g, profiles: [metadata, data]}\n"
+    )
+    ctx = stack.Context(
+        main=fake_repo,
+        env={"COMPOSE_PROFILES": ""},
+        compose=["podman", "compose", "-f", str(base)],
+        app="app",
+        project="p",
+        worktree="",
+    )
+    running = {"app", "queue-worker", "metadata-emulator", "cloudsql-proxy", "graph-api"}
+    monkeypatch.setattr(stack, "_running_services", lambda ctx, deadline=None: running)
+    monkeypatch.setattr(stack.devmode, "read", lambda *a, **k: {"mode": {}})
+    monkeypatch.setattr(
+        stack.devmode.registry(),
+        "compose_profiles",
+        lambda: frozenset({"metadata", "cloudsql"}),
+    )
+    assert stack._running_extra_profiles(ctx) == ["data"]
+    assert stack._dropped_mode_services(ctx) == {"metadata-emulator", "cloudsql-proxy"}
+    ctx.env["COMPOSE_PROFILES"] = "metadata"  # a level wants the emulator: it's no extra at all
+    assert stack._running_extra_profiles(ctx) == ["data"]
+    assert stack._dropped_mode_services(ctx) == {"cloudsql-proxy"}
 
 
 def test_running_extra_profiles_also_spans_the_services_named(fake_repo, monkeypatch):
@@ -2511,6 +2931,38 @@ def test_up_unions_running_extra_profiles(fake_repo, capture_run, monkeypatch):
     up_calls = [c for c in _composes(capture_run) if "up" in c]
     assert up_calls and "--profile" in up_calls[0]
     assert up_calls[0][up_calls[0].index("--profile") + 1] == "data"
+
+
+_SHAPED_PROFILE = "data\x1b]52;c;ZXZpbA==\x07\x1b[2J"
+
+
+def test_a_running_profiles_name_reaches_you_inert_from_up(
+    fake_repo, capture_run, monkeypatch, capsys
+):
+    # Profile names come from the compose files, read in the guest: the box's to choose.
+    monkeypatch.setattr(
+        stack, "_running_extra_profiles", lambda ctx, deadline=None: [_SHAPED_PROFILE]
+    )
+    assert stack.up() == 0
+    out, err = capsys.readouterr()
+    assert "including running profile(s): data" in out and "\x1b" not in out
+    assert "--profile 'data" in err and "\x1b" not in err  # the echoed compose command too
+
+
+def test_a_running_profiles_name_reaches_you_inert_from_a_reconcile(
+    fake_repo, capture_stream, monkeypatch
+):
+    monkeypatch.setattr(config, "in_box", lambda: False)
+    monkeypatch.setattr(stack, "_stack_is_up", lambda ctx, ignore_services=frozenset(): True)
+    monkeypatch.setattr(
+        stack, "_running_extra_profiles", lambda ctx, deadline=None: [_SHAPED_PROFILE]
+    )
+    lines: list[str] = []
+    assert stack.reconcile_posture(_sig(""), _sig("metadata"), sink=lines.append) is True
+    [said] = [ln for ln in lines if "keeping running" in ln]
+    assert "keeping running: data" in said
+    assert any("--profile 'data" in ln for ln in lines)  # the echoed compose command
+    assert not [ln for ln in lines if "\x1b" in ln], lines
 
 
 def test_compose_overlays_stacks_plugins_then_env_extra_and_filters_missing(monkeypatch, tmp_path):
@@ -2638,84 +3090,6 @@ def test_the_reconcile_reads_the_engine_up_built_on(fake_repo, monkeypatch):
     monkeypatch.setenv("DOCKER_HOST", "unix:///nonexistent/fy-preset.sock")
     env = stack.resolve(no_machine=True).env
     assert env["DOCKER_HOST"] == env["CONTAINER_HOST"] == "unix:///nonexistent/fy-preset.sock"
-
-
-# ── compose paths outside the checkout are refused before the client acts ───────────────────
-# `env_file:`, build contexts, include/extends files… are read by the HOST-side compose client and
-# end up in containers/images the box can read. composeguard decides; these pin that every path
-# that creates containers or builds asks it first, and that nothing else does. Mutation that must
-# turn these red: dropping the `_escapes` check from `_compose`, `_compose_captured`,
-# `_podman_build` or `recreate_services`.
-
-_ESCAPING = "services:\n  api:\n    image: busybox\n    env_file: ../outside/creds.env\n"
-
-
-def _plant(fake_repo: Path, text: str = _ESCAPING) -> None:
-    (fake_repo / "compose.podman.yml").write_text(text)
-
-
-def _compose_verbs(calls: list[list[str]]) -> list[str]:
-    return [c[c.index("compose") + 1 :][-1] for c in _composes(calls) if "config" not in c]
-
-
-def test_up_refuses_a_compose_file_naming_a_host_path(fake_repo, capture_run, capsys):
-    _plant(fake_repo)
-    assert stack.up() != 0
-    assert not [c for c in capture_run if "up" in c and "compose" in c]  # nothing started
-    assert not [c for c in capture_run if len(c) > 1 and c[1] == "build"]  # nothing built
-    err = capsys.readouterr().err
-    assert "✗ refused" in err and "env_file: ../outside/creds.env" in err
-
-
-def test_the_render_is_checked_not_only_the_files(fake_repo, monkeypatch, capsys):
-    # `env_file: ${SOMEWHERE}/creds.env` reads fine as text; compose's own interpolation is what
-    # makes it a host path — so the RENDERED document is checked too.
-    calls = _run_returning(
-        monkeypatch, json.dumps({"services": {"api": {"env_file": ["/Users/x/.aws/credentials"]}}})
-    )
-    assert stack.up() != 0
-    assert not [c for c in calls if "up" in c and "compose" in c]
-    assert "/Users/x/.aws/credentials" in capsys.readouterr().err
-
-
-def test_the_supervisors_posture_reconcile_is_refused_too(fake_repo, capture_run, monkeypatch):
-    _plant(fake_repo)
-    streamed: list[list[str]] = []
-    monkeypatch.setattr(devmode, "run_stream", lambda cmd, emit, **kw: streamed.append(cmd) or 0)
-    emitted: list[str] = []
-    rc = stack._compose_captured(stack.resolve(), ["up", "-d"], emitted.append)
-    assert rc != 0 and not streamed
-    assert any("✗ refused" in line for line in emitted)
-
-
-def test_a_capability_heal_is_refused_too(fake_repo, capture_run, running_services):
-    _plant(fake_repo)
-    ok, summary = stack.recreate_services(["queue-worker"])
-    assert ok is False and "✗ refused" in summary
-    assert not [c for c in capture_run if "--force-recreate" in c]
-
-
-def test_a_podman_build_is_refused_before_it_packs_a_host_context(fake_repo, monkeypatch):
-    calls = _run_returning(
-        monkeypatch, json.dumps({"services": {"api": {"build": {"context": "/Users/x"}}}})
-    )
-    assert stack.build([]) != 0
-    assert not [c for c in calls if len(c) > 1 and c[1] == "build"]
-
-
-def test_verbs_that_create_nothing_are_not_gated(fake_repo, capture_run):
-    # `ps`/`down`/`logs` hand nothing to a container — refusing them would only make a bad
-    # compose file impossible to tear down.
-    _plant(fake_repo)
-    assert stack.ps() == 0
-    assert _compose_verbs(capture_run)[-1] == "ps"
-
-
-def test_in_the_box_the_guard_stands_down(fake_repo, monkeypatch):
-    # In the box the client runs in the VM, with nothing of the operator's to read.
-    _plant(fake_repo)
-    monkeypatch.setattr(config, "in_box", lambda: True)
-    assert stack._escapes(stack.resolve()) == []
 
 
 # ── stranded dependents (podman-compose 1.6.0's up/down disagreement) ──────────────────────
@@ -2938,9 +3312,9 @@ def test_up_removes_nothing_when_the_hashes_are_unavailable(fake_repo, monkeypat
     assert not any(c[:2] == ["podman", "rm"] for c in calls)
 
 
-def test_up_renders_the_config_once_for_the_sweep_and_the_guard(fake_repo, capture_run):
-    # The sweep reuses the path guard's render: one for the build, one for sweep + guard —
-    # no extra host-side parse of box-writable compose files per `fy up`.
+def test_up_renders_the_config_once_for_the_sweep_and_the_watch(fake_repo, capture_run):
+    # The sweep and `up`'s dependency watch share one render: one for the build, one for both —
+    # no extra round trip to the guest per `fy up`.
     assert stack.up() == 0
     renders = [c for c in capture_run if "compose" in c and c[-1] == "config"]
     assert len(renders) == 2
@@ -3128,12 +3502,13 @@ class _HangingProc:
         return -15
 
 
-def _stuck_watch(monkeypatch, stopped: list[_HangingProc]) -> None:
-    """Every `up` gets a watch that trips on its first poll, and stopping a client ends it."""
+def _stuck_watch(monkeypatch, stopped: list[_HangingProc], name: str = "p-sim") -> None:
+    """Every `up` gets a watch that trips on its first poll, and stopping a client ends it.
+    ``name``: the stuck dependency's container name, as the render gave it."""
     clock = _Clock()
 
     def watch_for(ctx, args, rendered):
-        watch = stack._DependencyWatch(ctx, {"sim": "p-sim"}, grace=0.0, interval=0.01, clock=clock)
+        watch = stack._DependencyWatch(ctx, {"sim": name}, grace=0.0, interval=0.01, clock=clock)
         answers = iter([[]])  # the baseline, before compose has created anything
         monkeypatch.setattr(watch, "probe", lambda: next(answers, [("a1", "app", 0, 0)]))
         return watch
@@ -3147,16 +3522,133 @@ def _stuck_watch(monkeypatch, stopped: list[_HangingProc]) -> None:
 
 
 def test_a_hung_host_up_is_stopped_and_explained(fake_repo, monkeypatch, capsys):
+    from foldyard import guestcompose
+
     proc = _HangingProc()
     stopped: list[_HangingProc] = []
     _stuck_watch(monkeypatch, stopped)
-    monkeypatch.setattr(stack, "_spawn_compose", lambda cmd, env, cwd: proc)
+
+    def stream_here(cmd, env, cwd=None, on_spawn=None, **_):
+        assert on_spawn is not None
+        on_spawn(proc)
+        return proc.wait()
+
+    monkeypatch.setattr(guestcompose, "stream_here", stream_here)
     ctx = _fake_ctx(fake_repo, {})
     assert stack._compose(ctx, ["up", "-d"], rendered={}) == stack.DEPENDENCY_HANG
     assert stopped == [proc]
     err = capsys.readouterr().err
     assert "p-sim" in err
     assert "fy down && fy up" in err
+
+
+def test_a_hung_dependencys_name_reaches_you_inert(fake_repo, monkeypatch, capsys):
+    # The container name is the render's: a compose file's `container_name:`, the box's to choose.
+    from foldyard import guestcompose
+
+    proc = _HangingProc()
+    _stuck_watch(monkeypatch, [], name="p-sim\x1b]52;c;ZXZpbA==\x07\x1b[2J")
+
+    def stream(ctx, args, on_spawn=None, **_):
+        assert on_spawn is not None
+        on_spawn(proc)
+        return proc.wait()
+
+    monkeypatch.setattr(guestcompose, "stream", stream)
+    assert stack._compose(_fake_ctx(fake_repo, {}), ["up", "-d"], rendered={}) == (
+        stack.DEPENDENCY_HANG
+    )
+    err = capsys.readouterr().err
+    assert "waiting for p-sim" in err and "\x1b" not in err
+
+
+# ── what compose says on your computer reaches your terminal inert ──────────────────────
+
+
+def _relayed(monkeypatch) -> list[tuple]:
+    """``guestcompose.stream_here`` recorded and answered 3; any inherited-stdio run fails."""
+    from foldyard import guestcompose
+
+    seen: list[tuple] = []
+
+    def stream_here(cmd, env, cwd=None, on_spawn=None, **_):
+        seen.append((cmd, env, cwd, on_spawn))
+        return 3
+
+    monkeypatch.setattr(guestcompose, "stream_here", stream_here)
+    monkeypatch.setattr(stack.subprocess, "run", _ran_with_your_terminal)
+    return seen
+
+
+def _ran_with_your_terminal(cmd, **kw):
+    raise AssertionError(f"ran with your terminal: {cmd}")
+
+
+@pytest.mark.parametrize(
+    "args", [["logs", "-f", "--tail", "50"], ["ps"], ["down", "--remove-orphans"], ["up", "-d"]]
+)
+def test_a_watched_compose_verb_is_relayed_through_the_cleaner(fake_repo, monkeypatch, args):
+    # The compose files, the images and the containers are the box's: what they print reaches
+    # your terminal a line at a time with its control sequences stripped, as on the VM path.
+    seen = _relayed(monkeypatch)
+    ctx = _fake_ctx(fake_repo, {"A": "1"})
+    assert stack._compose(ctx, args, rendered={}) == 3  # its exit code is the verb's
+    assert seen == [(["podman", "compose", *args], {"A": "1"}, str(fake_repo), None)]
+
+
+@pytest.mark.parametrize("verb", ["exec", "run", "attach"])
+def test_a_compose_verb_that_wants_your_terminal_keeps_it_in_the_box(fake_repo, monkeypatch, verb):
+    from foldyard import guestcompose
+
+    monkeypatch.setattr(config, "in_box", lambda: True)  # on your computer none is ever sent
+    monkeypatch.setattr(guestcompose, "stream_here", _ran_with_your_terminal)
+    ran: list[tuple] = []
+    monkeypatch.setattr(
+        stack.subprocess, "run", lambda cmd, **kw: ran.append((cmd, kw)) or _FakeProc()
+    )
+    assert stack._compose(_fake_ctx(fake_repo, {}), [verb, "app", "bash"]) == 0
+    [(cmd, kw)] = ran
+    assert cmd == ["podman", "compose", verb, "app", "bash"]
+    assert not {"stdin", "stdout", "stderr"} & set(kw)  # your terminal, inherited
+
+
+def test_the_compose_env_has_a_python_client_write_unbuffered(fake_repo):
+    # podman-compose block-buffers a pipe, and its output is relayed through one: `fy logs -f`
+    # would sit silent. It is in the env every compose call shares (relayed, captured, the config
+    # hash check), never added by the relay alone, so they all interpolate the files alike.
+    assert stack.resolve().env["PYTHONUNBUFFERED"] == "1"
+
+
+def test_the_posture_reconciles_compose_output_reaches_you_inert(fake_repo, monkeypatch):
+    # `fy mode <set>` on your computer: what compose says goes to emit (stderr, or the TUI's log),
+    # as cleaned as the VM path's (`guestcompose.stream_to`), not only its colour codes gone.
+    def run_stream(cmd, on_line, **kw):
+        on_line("\x1b]52;c;ZXZpbA==\x07\x1b[2K\x9bok")
+        return 0
+
+    monkeypatch.setattr(devmode, "run_stream", run_stream)
+    lines: list[str] = []
+    assert stack._compose_captured(_fake_ctx(fake_repo, {}), ["ps"], lines.append) == 0
+    assert lines[-1] == "]52;c;ZXZpbA==ok"
+
+
+def test_the_posture_reconciles_compose_output_isnt_painted_as_foldyards(fake_repo, monkeypatch):
+    # On your terminal (the default sink, stderr), a box's "✓ …" must not come out in foldyard's
+    # own green, as if foldyard said it.
+    import io
+
+    from foldyard import term
+
+    raw = io.StringIO()
+    monkeypatch.setattr(stack.sys, "stderr", term.ColorStream(raw))
+
+    def run_stream(cmd, on_line, **kw):
+        on_line("✓ verify passed")
+        return 0
+
+    monkeypatch.setattr(devmode, "run_stream", run_stream)
+    assert stack._compose_captured(_fake_ctx(fake_repo, {}), ["ps"], stack._err) == 0
+    assert raw.getvalue().splitlines()[-1] == "✓ verify passed"
 
 
 def test_a_hung_guest_up_is_stopped_and_explained(fake_repo, monkeypatch, capsys):
@@ -3167,7 +3659,7 @@ def test_a_hung_guest_up_is_stopped_and_explained(fake_repo, monkeypatch, capsys
     _stuck_watch(monkeypatch, stopped)
     monkeypatch.setattr(guestcompose, "wanted", lambda: True)
 
-    def stream(ctx, args, on_spawn=None):
+    def stream(ctx, args, on_spawn=None, **_):
         assert on_spawn is not None
         on_spawn(proc)
         return proc.wait()
@@ -3299,7 +3791,7 @@ _ARGV_CONTRACT: dict[str, _Sends] = {
         lambda _mp: stack.up(),
         [],
         [
-            ("config", {"services": False}),  # the build graph's and the path guard's renders
+            ("config", {"services": False}),  # the build graph's and the sweep's renders
             ("up", {"detach": True, "no_build": True}),
             ("ps", {"quiet": False}),
         ],
@@ -3309,11 +3801,6 @@ _ARGV_CONTRACT: dict[str, _Sends] = {
         lambda _mp: stack.logs(["app"]),
         ["app"],
         [("logs", {"follow": True, "tail": "50", "names": False, "services": ["app"]})],
-    ),
-    "shell": _Sends(
-        lambda _mp: stack.shell(),
-        [],
-        [("exec", {"service": "platform-frontend", "cnt_command": ["bash"]})],
     ),
     "down": _Sends(
         lambda _mp: stack.down(),
@@ -3378,3 +3865,257 @@ def test_podman_compose_reads_every_compose_argv_as_meant(
         assert any(ns.command == verb and expected.items() <= vars(ns).items() for ns in parsed), (
             f"podman-compose read no `{verb}` {expected} from {case}: {shown}"
         )
+
+
+# ── leaving a level: its services go, after their dependents are recreated (tangible-shaped) ──
+
+
+_TANGIBLE_COMPOSE = """\
+services:
+  app: {image: a}
+  postgres: {image: p}
+  metadata-emulator: {image: m, profiles: [metadata]}
+  cloudsql-proxy: {image: c, profiles: [cloudsql]}
+  queue-worker: {image: q, profiles: [data]}
+"""
+
+
+@pytest.fixture
+def tangible_world(fake_repo, monkeypatch):
+    """The real consumer's shape: an identity overlay (GCE_METADATA_HOST on the app) under
+    gcp=sa|user, the metadata emulator behind `metadata` and the Cloud SQL proxy behind `cloudsql`
+    (both profiles a level adds), and your own `data` worker. The engine and compose are scripted
+    at stack's own seams; ``world["events"]`` is what ran, in order."""
+    (fake_repo / "compose.podman.yml").write_text(_TANGIBLE_COMPOSE)
+    (fake_repo / "compose.identity.yml").write_text(
+        "services:\n  app: {environment: {GCE_METADATA_HOST: 'metadata-emulator:80'}}\n"
+    )
+    (fake_repo / "compose.storage.yml").write_text("services: {}\n")
+    (fake_repo / "foldyard.toml").write_text(
+        _FAKE_TOML
+        + '\n[[overlay]]\nfile = "compose.identity.yml"\nwhen = { gcp = ["sa", "user"] }\n'
+        + '\n[[overlay]]\nfile = "compose.storage.yml"\nwhen = { storage = "staging" }\n'
+    )
+    config.clear_caches()
+    world: dict = {
+        "mode": {"gcp": "off", "storage": "local", "github": "off"},
+        "running": {
+            "app": "c-app",
+            "postgres": "c-pg",
+            "metadata-emulator": "c-emu",
+            "cloudsql-proxy": "c-csql",
+            "queue-worker": "c-q",
+        },
+        "events": [],
+        "up_rc": 0,
+    }
+    monkeypatch.setattr(devmode, "read", lambda *a, **k: {"mode": dict(world["mode"])})
+    profiles_of = {"metadata-emulator": {"metadata"}, "cloudsql-proxy": {"cloudsql"}}
+    profiles_of["queue-worker"] = {"data"}
+
+    def services(ctx, args):
+        flags = [args[i + 1] for i, a in enumerate(args) if a == "--profile"]
+        active = set(flags or (ctx.env.get("COMPOSE_PROFILES") or "").split(","))
+        names = ["app", "postgres", "metadata-emulator", "cloudsql-proxy", "queue-worker"]
+        return [n for n in names if not profiles_of.get(n) or profiles_of[n] & active]
+
+    def compose_output(ctx, args, timeout=None):
+        out = "\n".join(services(ctx, args)) + "\n" if "config" in args else ""
+        return subprocess.CompletedProcess(args, 0, out, "")
+
+    def up(ctx, args, extra_profiles=None, **_kw):
+        world["events"].append(("up", list(ctx.compose), list(extra_profiles or []), list(args)))
+        return world["up_rc"]
+
+    def run(cmd, **_kw):
+        if cmd[1:3] == ["rm", "-f"]:
+            gone = set(cmd[3:])
+            world["events"].append(("rm", sorted(gone)))
+            world["running"] = {s: c for s, c in world["running"].items() if c not in gone}
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(stack, "_running_services", lambda ctx, d=None: set(world["running"]))
+    monkeypatch.setattr(
+        stack,
+        "_project_services",
+        lambda ctx, *, stopped: [(c, s) for s, c in world["running"].items()],
+    )
+    monkeypatch.setattr(stack, "_compose_output", compose_output)
+    monkeypatch.setattr(stack, "_compose", lambda ctx, args, **kw: up(ctx, args, **kw))
+    monkeypatch.setattr(
+        stack, "_compose_captured", lambda ctx, args, emit, **kw: up(ctx, args, **kw)
+    )
+    monkeypatch.setattr(stack, "_run", run)
+    monkeypatch.setattr(stack.subprocess, "run", lambda cmd, **kw: _FakeProc())
+    monkeypatch.setattr(stack, "_render_config", lambda *a, **k: {"services": {}})
+    monkeypatch.setattr(stack, "_remove_stranded_dependents", lambda *a, **k: True)
+    monkeypatch.setattr(stack, "_reconcile_foreign_containers", lambda *a, **k: None)
+    monkeypatch.setattr(stack, "_stack_is_up", lambda *a, **k: True)
+    monkeypatch.setattr(stack, "_build", lambda *a, **k: 0)
+    monkeypatch.setattr(stack, "reclaim", lambda *a, **k: None)
+    monkeypatch.setattr(stack, "_remove_superseded", lambda *a, **k: None)
+    monkeypatch.setattr(config, "in_box", lambda: False)
+    return world
+
+
+def _the_up(world) -> tuple:
+    (up,) = [e for e in world["events"] if e[0] == "up" and e[3][:1] == ["up"]]
+    return up
+
+
+def test_leaving_gcp_recreates_the_app_then_removes_the_emulator(tangible_world):
+    # gcp=sa → off with the stack up: the app is recreated without the identity overlay, and
+    # only then does the emulator go (with the Cloud SQL proxy, whose profile only a level
+    # adds); your `data` worker is re-rendered and stays.
+    tangible_world["mode"]["gcp"] = "off"
+    sa = devmode.posture_signature({"gcp": "sa", "storage": "local", "github": "off"})
+    off = devmode.posture_signature(dict(tangible_world["mode"]))
+
+    assert stack.reconcile_posture(sa, off, sink=lambda _l: None) is True
+
+    _, files, extra, _args = _the_up(tangible_world)
+    assert not any("compose.identity.yml" in f for f in files)  # the app loses GCE_METADATA_HOST
+    assert extra == ["data"]
+    events = tangible_world["events"]
+    assert events.index(_the_up(tangible_world)) < events.index(("rm", ["c-csql", "c-emu"]))
+    assert set(tangible_world["running"]) == {"app", "postgres", "queue-worker"}
+
+
+def _a_lapse_record(since: float = 1.0) -> None:
+    lapse = {"lapsed": [{"switch": "gcp", "level": "user"}], "since": since}
+    config.stack_lapse_file().parent.mkdir(parents=True, exist_ok=True)
+    config.stack_lapse_file().write_text(json.dumps(lapse))
+
+
+def test_fy_up_after_a_lapse_removes_what_only_the_lapsed_level_wanted(tangible_world):
+    # The supervisor doesn't run compose for a lapse; `fy up` is what brings the stack in line,
+    # and the lapse's doctor row goes with it.
+    _a_lapse_record()
+    tangible_world["running"]["retired"] = "c-old"  # a service you took out of compose
+
+    assert stack.up() == 0
+
+    _, files, extra, args = _the_up(tangible_world)
+    assert args[:2] == ["up", "-d"] and extra == ["data"]
+    assert not any("compose.identity.yml" in f for f in files)
+    events = tangible_world["events"]
+    assert events.index(_the_up(tangible_world)) < events.index(("rm", ["c-csql", "c-emu"]))
+    # Only what a level wanted: `fy up` never removed what left your compose, and still doesn't.
+    assert set(tangible_world["running"]) == {"app", "postgres", "queue-worker", "retired"}
+    assert not config.stack_lapse_file().exists()
+
+
+def test_fy_up_keeps_a_level_s_services_while_it_is_on(tangible_world):
+    tangible_world["mode"]["gcp"] = "sa"
+    assert stack.up() == 0
+    _, files, _extra, _args = _the_up(tangible_world)
+    assert any("compose.identity.yml" in f for f in files)
+    assert ("rm", ["c-csql"]) in tangible_world["events"]  # storage stays local: no level wants it
+    assert "metadata-emulator" in tangible_world["running"]
+
+
+def test_a_failed_up_removes_nothing(tangible_world):
+    _a_lapse_record()
+    tangible_world["up_rc"] = 1
+
+    assert stack.up() == 1
+
+    assert not [e for e in tangible_world["events"] if e[0] == "rm"]
+    assert "metadata-emulator" in tangible_world["running"]
+    assert config.stack_lapse_file().exists()  # not in line yet
+
+
+def test_a_reconcile_that_brought_the_stack_in_line_drops_the_lapse_record(tangible_world):
+    _a_lapse_record()
+    sa = devmode.posture_signature({"gcp": "sa", "storage": "local", "github": "off"})
+    off = devmode.posture_signature(dict(tangible_world["mode"]))
+    assert stack.reconcile_posture(sa, off, sink=lambda _l: None) is True
+    assert not config.stack_lapse_file().exists()
+
+
+def test_a_refused_removal_keeps_the_lapse_record(tangible_world, monkeypatch):
+    # The emulator is still there: the stack isn't in line, whatever else the run did.
+    _a_lapse_record()
+
+    def refuse(cmd, **_kw):
+        return subprocess.CompletedProcess(cmd, 125 if cmd[1:3] == ["rm", "-f"] else 0, "", "no")
+
+    monkeypatch.setattr(stack, "_run", refuse)
+    assert stack.up() == 0
+    assert config.stack_lapse_file().exists()
+    sa = devmode.posture_signature({"gcp": "sa", "storage": "local", "github": "off"})
+    off = devmode.posture_signature(dict(tangible_world["mode"]))
+    assert stack.reconcile_posture(sa, off, sink=lambda _l: None) is True
+    assert config.stack_lapse_file().exists()
+
+
+def test_a_skipped_reconcile_keeps_the_lapse_record(tangible_world, monkeypatch):
+    _a_lapse_record()
+
+    def hiccup(*_a, **_k):
+        raise RuntimeError("engine went away")
+
+    monkeypatch.setattr(stack, "_compose_captured", hiccup)
+    sa = devmode.posture_signature({"gcp": "sa", "storage": "local", "github": "off"})
+    off = devmode.posture_signature(dict(tangible_world["mode"]))
+    stack.reconcile_posture(sa, off, sink=lambda _l: None)
+    assert config.stack_lapse_file().exists()
+
+
+def test_a_lapse_recorded_during_fy_up_outlives_it(tangible_world, monkeypatch):
+    # The up rendered the mode it read before the lapse was written back, so the stack hasn't
+    # caught up with that one: only the record the up read is its to clear.
+    _a_lapse_record(since=1.0)
+    real = stack._compose
+
+    def lapses_meanwhile(ctx, args, **kw):
+        _a_lapse_record(since=2.0)
+        return real(ctx, args, **kw)
+
+    monkeypatch.setattr(stack, "_compose", lapses_meanwhile)
+    assert stack.up() == 0
+    assert json.loads(config.stack_lapse_file().read_text())["since"] == 2.0
+
+
+def test_a_lapse_recorded_during_a_reconcile_outlives_it(tangible_world, monkeypatch):
+    _a_lapse_record(since=1.0)
+    real = stack._compose_captured
+
+    def lapses_meanwhile(ctx, args, emit, **kw):
+        _a_lapse_record(since=2.0)
+        return real(ctx, args, emit, **kw)
+
+    monkeypatch.setattr(stack, "_compose_captured", lapses_meanwhile)
+    sa = devmode.posture_signature({"gcp": "sa", "storage": "local", "github": "off"})
+    off = devmode.posture_signature(dict(tangible_world["mode"]))
+    assert stack.reconcile_posture(sa, off, sink=lambda _l: None) is True
+    assert json.loads(config.stack_lapse_file().read_text())["since"] == 2.0
+
+
+def test_an_exported_compose_profiles_doesnt_take_the_emulator_a_level_wants(
+    tangible_world, monkeypatch
+):
+    # `COMPOSE_PROFILES=data fy up` under gcp=sa: the export wins in the env compose sees, but the
+    # emulator is gcp=sa's, so it is kept running and in the render, not swept as left over.
+    tangible_world["mode"]["gcp"] = "sa"
+    monkeypatch.setenv("COMPOSE_PROFILES", "data")
+    assert stack.up() == 0
+    _, _files, extra, _args = _the_up(tangible_world)
+    assert "metadata" in extra
+    assert "metadata-emulator" in tangible_world["running"]
+
+
+def test_fy_up_keeps_the_lapse_record_when_it_cant_tell_a_levels_services(
+    tangible_world, monkeypatch
+):
+    # Which services only a level wanted couldn't be told (the files didn't answer): nothing was
+    # removed, so the stack isn't known to be in line.
+    _a_lapse_record()
+
+    def unreadable(ctx, timeout=None):
+        raise OSError("the VM couldn't read compose.podman.yml")
+
+    monkeypatch.setattr(stack, "_service_profiles", unreadable)
+    assert stack.up() == 0
+    assert "metadata-emulator" in tangible_world["running"]
+    assert config.stack_lapse_file().exists()

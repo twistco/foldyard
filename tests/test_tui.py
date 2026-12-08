@@ -16,11 +16,13 @@ import json
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import timedelta
-from typing import cast
+from typing import ClassVar, cast
 
 import pytest
+from rich.text import Text
+from textual.content import Content
 
 from foldyard import config, configpin, devmode, plugins, tui
 
@@ -45,6 +47,18 @@ def _text(static) -> str:
 def _fid(app) -> str | None:
     """The focused widget's id (None if nothing focused) — narrows the Optional `focused`."""
     return app.focused.id if app.focused else None
+
+
+def _mode_button(app, axis: str, value: str) -> tui.ModeButton:
+    """The Mode tab's button for ``axis``=``value``, found by the switch and level it carries:
+    its id is never built from them."""
+    return next(b for b in app.query(tui.ModeButton) if (b.axis, b.value) == (axis, value))
+
+
+def _focused_mode(app) -> tuple[str, str] | None:
+    """The focused mode button's (switch, level), or None when focus is elsewhere."""
+    focused = app.focused
+    return (focused.axis, focused.value) if isinstance(focused, tui.ModeButton) else None
 
 
 # ── devmode: pure logic ─────────────────────────────────────────────────────────────
@@ -271,6 +285,11 @@ class _CleanDrift:
     # us — so the stand-in carries the real field shape, not just what the TUI path touches.
     pinned = dict.fromkeys(configpin.PINNED_FILES)
     tree = dict.fromkeys(configpin.PINNED_FILES)
+    refused: ClassVar[dict[str, str]] = {}
+    unadoptable: ClassVar[dict[str, str]] = {}
+
+    def refused_note(self) -> str:
+        return ""
 
     def summary(self) -> str:
         return ""
@@ -423,7 +442,7 @@ async def test_mode_button_targets_the_selected_workspace(monkeypatch):
         app = cast(tui.DevModeTui, pilot.app)
         app.query_one("#workspaces", tui.WorkspaceList).index = 1  # highlight the 'feat' worktree
         await pilot.pause()
-        btn = app.query_one("#github-on", tui.Button)
+        btn = _mode_button(app, "github", "on")
         app.on_button_pressed(tui.Button.Pressed(btn))
     assert seen["updates"] == {"github": "on"}
     assert seen["wt"] == "feat"  # wrote feat's posture under feat's binding, not main's
@@ -531,8 +550,8 @@ async def test_rapid_mode_toggles_serialize_the_stack_reconciles(monkeypatch):
         await pilot.pause()
         app = cast(tui.DevModeTui, pilot.app)
         # two back-to-back mode-button presses, no waiting in between (the rapid toggle)
-        app.on_button_pressed(tui.Button.Pressed(app.query_one("#gcp-logs", tui.Button)))
-        app.on_button_pressed(tui.Button.Pressed(app.query_one("#gcp-off", tui.Button)))
+        app.on_button_pressed(tui.Button.Pressed(_mode_button(app, "gcp", "logs")))
+        app.on_button_pressed(tui.Button.Pressed(_mode_button(app, "gcp", "off")))
         await app.workers.wait_for_complete()
     assert counts["max_active"] == 1  # the reconciles never overlapped
     assert calls == [("0", "1"), ("1", "2")]  # both ran, in order, chained
@@ -582,10 +601,10 @@ async def test_rapid_toggles_on_different_worktrees_both_reconcile(monkeypatch):
         lv = app.query_one("#workspaces", tui.WorkspaceList)
         lv.index = 0  # main
         await pilot.pause()
-        app.on_button_pressed(tui.Button.Pressed(app.query_one("#github-on", tui.Button)))
+        app.on_button_pressed(tui.Button.Pressed(_mode_button(app, "github", "on")))
         lv.index = 1  # feat — immediately, while main's reconcile may still be running
         await pilot.pause()
-        app.on_button_pressed(tui.Button.Pressed(app.query_one("#github-off", tui.Button)))
+        app.on_button_pressed(tui.Button.Pressed(_mode_button(app, "github", "off")))
         await app.workers.wait_for_complete()
     assert sorted(reconciled) == ["", "feat"]  # each ran once, under its own worktree
 
@@ -631,7 +650,7 @@ async def test_mode_grid_rebuilds_for_selected_worktree_axes(monkeypatch):
         app.refresh_mode()
         await pilot.pause()
         assert [row.axis for row in app.query(tui.AxisRow)] == ["github", "gcp"]
-        assert app.query_one("#gcp-logs", tui.Button)
+        assert _mode_button(app, "gcp", "logs")
 
 
 async def test_opens_on_the_checkout_it_was_launched_from(monkeypatch):
@@ -1597,7 +1616,12 @@ async def test_copy_takes_a_request_or_a_hosts_rows_as_json(monkeypatch):
 
 def _footer(app) -> dict[str, str]:
     """What the footer SHOWS right now, key → its label: the rendered keys, so a cursor move
-    that changed the bindings but never repainted the footer fails too."""
+    that changed the bindings but never repainted the footer fails too. Empty while it repaints:
+    Textual removes the old keys before it adds the new ones (under the footer's lock), and a key
+    missing only for that moment isn't one the row doesn't have (the flake of 2026-11-23). So wait
+    for a key that should be THERE."""
+    if app.query_one(tui.Footer).lock.is_locked:
+        return {}
     return {str(k.key): str(k.description) for k in app.query("FooterKey")}
 
 
@@ -1621,7 +1645,7 @@ async def test_the_footer_names_what_each_key_does_on_the_row_under_the_cursor(m
             footer = _footer(app)
             assert footer["a"] == a and footer["l"] == "copy log row", line
         tree.cursor_line = 3  # the "… earlier" note: nothing to copy, its host still to allow
-        await _until(pilot, lambda: "l" not in _footer(app))
+        await _until(pilot, lambda: (f := _footer(app)).get("a") == "allow host" and "l" not in f)
         footer = _footer(app)
         assert footer["a"] == "allow host" and "l" not in footer
 
@@ -1637,13 +1661,13 @@ def test_copied_json_is_printable_ascii_whatever_the_box_wrote():
 async def test_down_enters_grid_then_arrows_move_between_cells():
     async with tui.DevModeTui().run_test() as pilot:
         await pilot.press("down")  # tab strip → first cell
-        assert _fid(pilot.app) == "gcp-off"
+        assert _focused_mode(pilot.app) == ("gcp", "off")
         await pilot.press("right")
-        assert _fid(pilot.app) == "gcp-logs"
+        assert _focused_mode(pilot.app) == ("gcp", "logs")
         await pilot.press("down")  # next row (the storage axis now sits under gcp), same column
-        assert _fid(pilot.app) == "storage-staging"
+        assert _focused_mode(pilot.app) == ("storage", "staging")
         await pilot.press("up")
-        assert _fid(pilot.app) == "gcp-logs"
+        assert _focused_mode(pilot.app) == ("gcp", "logs")
 
 
 async def test_left_off_left_column_focuses_workspaces():
@@ -1683,7 +1707,7 @@ async def test_right_edge_stays_put():
         await pilot.press("down", "left")  # into grid then to workspaces
         await pilot.press("right")  # workspaces → grid first cell
         await pilot.press("right", "right", "right", "right")  # past the last gcp cell
-        assert _fid(pilot.app) == "gcp-user"  # clamped, not wrapped/crashed
+        assert _focused_mode(pilot.app) == ("gcp", "user")  # clamped, not wrapped/crashed
 
 
 async def test_selected_status_describes_focused_mode():
@@ -1870,17 +1894,17 @@ async def test_mode_grid_arrows_cross_columns_when_two_wide():
         app = pilot.app
         assert app.query_one("#mode-grid", tui.ModeGrid).cols == 2
         await pilot.press("down")  # tab strip → first cell
-        assert _fid(app) == f"{axes[0]}-off"
+        assert _focused_mode(app) == (axes[0], "off")
         await pilot.press("down")  # one visual row down = two axes on in DOM order
-        assert _fid(app) == f"{axes[2]}-{devmode.axes()[axes[2]][0]}"
+        assert _focused_mode(app) == (axes[2], devmode.axes()[axes[2]][0])
         # → off the right edge of a left-column axis crosses into its right-column neighbour…
         last0 = devmode.axes()[axes[0]][-1]
-        app.query_one(f"#{axes[0]}-{last0}", tui.Button).focus()
+        _mode_button(app, axes[0], last0).focus()
         await pilot.press("right")
-        assert _fid(app) == f"{axes[1]}-{devmode.axes()[axes[1]][0]}"
+        assert _focused_mode(app) == (axes[1], devmode.axes()[axes[1]][0])
         # …and ← off its left edge lands back on the left-column axis's last button (not workspaces)
         await pilot.press("left")
-        assert _fid(app) == f"{axes[0]}-{last0}"
+        assert _focused_mode(app) == (axes[0], last0)
 
 
 # ── TUI: responsive layout (detail pane fills, never overflows) ───────────────────────
@@ -2002,7 +2026,7 @@ async def test_open_code_hidden_on_new_worktree_row():
 
 def test_workspace_card_shows_app_port():
     rendered = tui._render_ws(_two_workspaces()[1])
-    assert "http://localhost:3007" in rendered
+    assert "http://localhost:3007" in rendered.plain
 
 
 async def test_new_worktree_card_is_last_and_opens_modal():
@@ -2105,7 +2129,7 @@ async def test_mode_button_prompts_for_a_missing_secret_before_applying(monkeypa
     async with tui.DevModeTui().run_test() as pilot:
         await pilot.pause()
         app = cast(tui.DevModeTui, pilot.app)
-        btn = app.query_one("#github-on", tui.Button)
+        btn = _mode_button(app, "github", "on")
         app.on_button_pressed(tui.Button.Pressed(btn))
         await pilot.pause()
         assert isinstance(app.screen, tui.SecretScreen)
@@ -2138,7 +2162,7 @@ async def test_mode_button_secret_store_failure_is_reported_not_claimed(monkeypa
         await pilot.pause()
         app = cast(tui.DevModeTui, pilot.app)
         monkeypatch.setattr(app, "notify", lambda msg, **_k: toasts.append(str(msg)))
-        app.on_button_pressed(tui.Button.Pressed(app.query_one("#github-on", tui.Button)))
+        app.on_button_pressed(tui.Button.Pressed(_mode_button(app, "github", "on")))
         await pilot.pause()
         for ch in "ghp_abc":
             await pilot.press(ch)
@@ -2156,7 +2180,7 @@ async def test_mode_button_secret_cancel_leaves_the_posture_unchanged(monkeypatc
     async with tui.DevModeTui().run_test() as pilot:
         await pilot.pause()
         app = cast(tui.DevModeTui, pilot.app)
-        app.on_button_pressed(tui.Button.Pressed(app.query_one("#github-on", tui.Button)))
+        app.on_button_pressed(tui.Button.Pressed(_mode_button(app, "github", "on")))
         await pilot.pause()
         await pilot.press("escape")
         await pilot.pause()
@@ -2173,7 +2197,7 @@ async def test_mode_button_secret_wrong_shape_stays_on_the_modal(monkeypatch, tm
     async with tui.DevModeTui().run_test() as pilot:
         await pilot.pause()
         app = cast(tui.DevModeTui, pilot.app)
-        app.on_button_pressed(tui.Button.Pressed(app.query_one("#github-on", tui.Button)))
+        app.on_button_pressed(tui.Button.Pressed(_mode_button(app, "github", "on")))
         await pilot.pause()
         for ch in "nope":
             await pilot.press(ch)
@@ -2210,7 +2234,7 @@ async def test_mode_button_secret_takes_a_key_file_by_path(monkeypatch, tmp_path
     async with tui.DevModeTui().run_test() as pilot:
         await pilot.pause()
         app = cast(tui.DevModeTui, pilot.app)
-        app.on_button_pressed(tui.Button.Pressed(app.query_one("#github-on", tui.Button)))
+        app.on_button_pressed(tui.Button.Pressed(_mode_button(app, "github", "on")))
         await pilot.pause()
         assert isinstance(app.screen, tui.SecretScreen)
         assert "path" in _text(app.screen.query_one("#sec-body", tui.Static))
@@ -2253,7 +2277,7 @@ async def test_secret_dialog_takes_a_drop_that_arrived_with_nothing_focused(monk
     async with tui.DevModeTui().run_test() as pilot:
         await pilot.pause()
         app = cast(tui.DevModeTui, pilot.app)
-        app.on_button_pressed(tui.Button.Pressed(app.query_one("#github-on", tui.Button)))
+        app.on_button_pressed(tui.Button.Pressed(_mode_button(app, "github", "on")))
         await pilot.pause()
         assert isinstance(app.screen, tui.SecretScreen)
         app.screen.set_focus(None)  # what AppBlur did when the drag left for Finder
@@ -2314,10 +2338,88 @@ async def test_mode_button_refuses_a_switch_overlapping_another_and_says_which(
         await pilot.pause()
         app = cast(tui.DevModeTui, pilot.app)
         monkeypatch.setattr(app, "notify", lambda msg, **_k: toasts.append(str(msg)))
-        app.on_button_pressed(tui.Button.Pressed(app.query_one("#b-on", tui.Button)))
+        app.on_button_pressed(tui.Button.Pressed(_mode_button(app, "b", "on")))
         await pilot.pause()
     assert any("a=on and b=on" in t and "`fy mode a=off`" in t for t in toasts)
     assert state.read_text() == '{"a": "on"}'
+
+
+def _switch_world(monkeypatch, tmp_path, switches: Mapping[str, tuple[str, ...]]) -> list:
+    """Bind a registry of just ``switches`` (name → levels) and stub the mode write; returns
+    the list each button press's ``set_mode`` updates land in."""
+    from pbt import Registry, Switch, SyntheticPlugin
+
+    axes = [
+        Switch(name=n, levels=levels, blurb=dict.fromkeys(levels, "-"))
+        for n, levels in switches.items()
+    ]
+    cfg = config.Config(
+        repo_root=config.repo_root(), worktree="", toml={"project": {"name": "generic"}}
+    )
+    reg = Registry([SyntheticPlugin(axes, [], ())], config=cfg)
+    monkeypatch.setattr(devmode, "registry", lambda: reg)
+    monkeypatch.setattr(config, "mode_file", lambda: tmp_path / "dev-mode.json")
+    monkeypatch.setattr(config, "mirror_file", lambda: tmp_path / "mirror.json")
+    monkeypatch.setattr(devmode, "in_box", lambda: False)
+    monkeypatch.setattr(devmode, "missing_secrets", lambda updates: [])
+    sets: list = []
+    monkeypatch.setattr(devmode, "set_mode", _unchanged_set_mode(sets))
+    return sets
+
+
+async def test_a_hyphenated_switchs_button_sets_that_switch(monkeypatch, tmp_path):
+    # A button's id was "<switch>-<level>", so splitting it read `sanity-editor`'s off button as
+    # switch `sanity`, level `editor-off` — refused. The button carries its switch and level.
+    sets = _switch_world(
+        monkeypatch, tmp_path, {"sanity": ("off", "on"), "sanity-editor": ("off", "on")}
+    )
+    async with tui.DevModeTui().run_test() as pilot:
+        await pilot.pause()
+        app = cast(tui.DevModeTui, pilot.app)
+        for axis, value in (("sanity-editor", "on"), ("sanity-editor", "off"), ("sanity", "on")):
+            app.on_button_pressed(tui.Button.Pressed(_mode_button(app, axis, value)))
+            await pilot.pause()
+    assert sets == [{"sanity-editor": "on"}, {"sanity-editor": "off"}, {"sanity": "on"}]
+
+
+async def test_a_switch_named_outside_textuals_id_rules_still_shows_and_sets(monkeypatch, tmp_path):
+    # `[[inject]] switch` only has to be printable, so `api.v2`, `a[b]` or `my api` is accepted
+    # config; built into a button id it raised BadIdentifier and `fy tui` exited on start. The
+    # buttons are found by the switch and level they carry, never by a selector.
+    names = ("api.v2", "a[b]", "my api", "sanity")
+    levels = ("off", "on.x", "on_x")  # one id if the odd characters were folded away
+    sets = _switch_world(monkeypatch, tmp_path, dict.fromkeys(names, levels))
+    async with tui.DevModeTui().run_test() as pilot:
+        await pilot.pause()
+        app = cast(tui.DevModeTui, pilot.app)
+        app.refresh_mode()  # the per-tick lookup of each row's buttons
+        rows = {r.axis: r for r in app.query(tui.AxisRow)}
+        assert list(rows) == list(names)
+        for row in rows.values():
+            buttons = {b.value: b for b in row.query(tui.ModeButton)}
+            assert list(buttons) == list(levels) and buttons["off"].variant == "success"
+            app.on_button_pressed(tui.Button.Pressed(buttons["on.x"]))
+            await pilot.pause()
+        ids = [b.id for b in app.query(tui.ModeButton)]
+        assert len(set(ids)) == len(ids)
+    assert sets == [{n: "on.x"} for n in names]
+
+
+async def test_a_switch_named_like_a_foldyard_widget_is_still_just_a_switch(monkeypatch, tmp_path):
+    # A readable "<switch>-<level>" id can be one of foldyard's own: switch `fix` gave `fix-on`,
+    # which the press handler took for a Doctor repair button (KeyError, and the app went down),
+    # and `doctor`/`refresh` the Doctor tab's re-run. A mode button's id is never built from names.
+    switches = {"fix": ("off", "on"), "doctor": ("off", "refresh"), "tab": ("off", "doctor")}
+    sets = _switch_world(monkeypatch, tmp_path, switches)
+    async with tui.DevModeTui().run_test() as pilot:
+        await pilot.pause()
+        app = cast(tui.DevModeTui, pilot.app)
+        ours = {w.id for w in app.query("*") if w.id and not isinstance(w, tui.ModeButton)}
+        assert not ours & {b.id for b in app.query(tui.ModeButton)}
+        for axis, levels in switches.items():
+            app.on_button_pressed(tui.Button.Pressed(_mode_button(app, axis, levels[1])))
+            await pilot.pause()
+    assert sets == [{axis: levels[1]} for axis, levels in switches.items()]
 
 
 async def test_mode_button_secret_empty_paste_skips_and_applies(monkeypatch, tmp_path):
@@ -2328,7 +2430,7 @@ async def test_mode_button_secret_empty_paste_skips_and_applies(monkeypatch, tmp
     async with tui.DevModeTui().run_test() as pilot:
         await pilot.pause()
         app = cast(tui.DevModeTui, pilot.app)
-        app.on_button_pressed(tui.Button.Pressed(app.query_one("#github-on", tui.Button)))
+        app.on_button_pressed(tui.Button.Pressed(_mode_button(app, "github", "on")))
         await pilot.pause()
         await pilot.press("enter")
         await pilot.pause()
@@ -2342,7 +2444,7 @@ async def test_mode_button_with_nothing_missing_applies_directly(monkeypatch, tm
     async with tui.DevModeTui().run_test() as pilot:
         await pilot.pause()
         app = cast(tui.DevModeTui, pilot.app)
-        app.on_button_pressed(tui.Button.Pressed(app.query_one("#gcp-logs", tui.Button)))
+        app.on_button_pressed(tui.Button.Pressed(_mode_button(app, "gcp", "logs")))
         await pilot.pause()
         assert not isinstance(app.screen, tui.SecretScreen)
     assert sets == [{"gcp": "logs"}]
@@ -2943,8 +3045,8 @@ class _UnadoptedDrift(_CleanDrift):
     label = "worktree feat"
     worktree = "feat"
 
-    def diff(self) -> str:
-        return ""
+    def diff_rows(self) -> list[configpin.DiffRow]:
+        return []
 
 
 async def test_unadopted_checkout_asks_in_a_modal_instead_of_hanging(monkeypatch):
@@ -2977,6 +3079,41 @@ async def test_unadopted_checkout_asks_in_a_modal_instead_of_hanging(monkeypatch
         await pilot.pause()
         assert len(adopted) == 1
         assert ups == ["feat"]
+
+
+class _UnreadDrift(_UnadoptedDrift):
+    refused: ClassVar[dict[str, str]] = {"foldyard.local.toml": "not a regular file"}
+    unadoptable = refused
+
+    def refused_note(self) -> str:
+        return "foldyard.local.toml isn't read: not a regular file — not adoptable until fixed"
+
+
+async def test_the_adopt_modal_offers_no_adopt_a_file_that_isnt_read_would_refuse(monkeypatch):
+    adopted: list = []
+    monkeypatch.setattr(devmode, "workspaces", _two_workspaces)
+    monkeypatch.setattr(devmode, "box_up", lambda name: (0, "box up"))
+    monkeypatch.setattr(tui.configpin, "inspect", lambda cfg: _UnreadDrift())
+    monkeypatch.setattr(tui.configpin, "adopt", lambda cfg, **_kw: adopted.append(cfg))
+
+    async with tui.DevModeTui().run_test() as pilot:
+        await pilot.pause()
+        app = cast(tui.DevModeTui, pilot.app)
+        lv = app.query_one("#workspaces", tui.WorkspaceList)
+        lv.focus()
+        lv.index = 1
+        await pilot.pause()
+        await pilot.press("d")
+        await pilot.pause()
+        assert isinstance(app.screen, tui.AdoptConfigScreen)
+        shown = " ".join(_text(w) for w in app.screen.query(tui.Static))
+        assert "isn't read: not a regular file" in shown
+        assert "a adopt" not in shown
+
+        await pilot.press("a")
+        await pilot.pause()
+        assert adopted == []
+        assert isinstance(app.screen, tui.AdoptConfigScreen)  # still asking, not answered
 
 
 async def test_the_adopt_modal_reopens_when_the_tree_changed_while_it_was_open(monkeypatch):
@@ -3016,7 +3153,11 @@ async def test_the_adopt_modal_shows_what_the_branch_changes_about_mains_config(
     the diff against the config the host already runs for main, right where the answer is given."""
     base = configpin.Baseline(
         digest="deadbeefdeadbeef",
-        body='--- main-adopted/foldyard.toml\n@@ [proxy] @@\n+passthrough = ["evil.example"]',
+        rows=(
+            ("header", "--- main-adopted/foldyard.toml"),
+            ("hunk", "@@ [proxy] @@"),
+            ("add", '+passthrough = ["evil.example"]'),
+        ),
         identical=False,
     )
     ups, adopted = [], []
@@ -3051,21 +3192,66 @@ async def test_the_adopt_modal_shows_what_the_branch_changes_about_mains_config(
         assert len(adopted) == 1 and ups == ["feat"]
 
 
+async def test_the_adopt_modal_styles_a_line_by_what_it_is_not_what_it_says(monkeypatch):
+    """A line inside a multi-line string can read `++ tree/…`, which after its `+` looks like a
+    file header. The modal styled lines by their text, so that addition was dimmed as framing;
+    it is styled by the kind the diff gave it (configpin.diff_rows)."""
+    prompt = '[claude]\nsystem_prompt = """\n{}\n"""\n'
+    rows = configpin.diff_rows(
+        {"foldyard.toml": prompt.format("-- adopted/foldyard.local.toml").encode()},
+        {"foldyard.toml": prompt.format("++ tree/foldyard.local.toml").encode()},
+        old="adopted",
+        new="tree",
+    )
+
+    class _Spoofed(_UnadoptedDrift):
+        label = "main"
+        worktree = ""
+
+        def diff_rows(self) -> list[configpin.DiffRow]:
+            return rows
+
+    monkeypatch.setattr(devmode, "workspaces", _two_workspaces)
+    monkeypatch.setattr(devmode, "box_up", lambda name: (0, "box up"))
+    monkeypatch.setattr(tui.configpin, "inspect", lambda cfg: _Spoofed())
+    monkeypatch.setattr(tui.configpin, "main_baseline", lambda drift: None)
+
+    async with tui.DevModeTui().run_test() as pilot:
+        await pilot.pause()
+        app = cast(tui.DevModeTui, pilot.app)
+        lv = app.query_one("#workspaces", tui.WorkspaceList)
+        lv.focus()
+        lv.index = 1
+        await pilot.pause()
+        await pilot.press("d")
+        await pilot.pause()
+
+        assert isinstance(app.screen, tui.AdoptConfigScreen)
+        shown = app.screen.query_one("#adopt-diff-body", tui.Static).render()
+        assert isinstance(shown, tui.Content)
+        styles = {shown.plain[sp.start : sp.end]: str(sp.style) for sp in shown.spans}
+        assert styles["--- adopted/foldyard.toml"] == "dim"  # the real header
+        assert styles["--- adopted/foldyard.local.toml"] == "red"
+        assert styles["+++ tree/foldyard.local.toml"] == "green"
+
+
 async def test_the_adopt_modals_diff_is_focused_so_a_long_one_can_be_scrolled(monkeypatch):
     """`DevModeTui` sets AUTO_FOCUS = None so the arrows drive its tab strip, which means a modal
     focuses something explicitly or nothing is focused at all. This one showed the config decision
     in a scroll pane and focused nothing, so ↑/↓/PageDown went nowhere and only the first
     screenful was reachable — on the one screen whose content has to be read in full before it's
     answered, and where a first adoption with no baseline renders the WHOLE config."""
-    long_diff = "--- adopted/foldyard.toml\n+++ tree/foldyard.toml\n" + "\n".join(
-        f'+host = "h{i}.example"' for i in range(200)
-    )
+    long_diff: list[configpin.DiffRow] = [
+        ("header", "--- adopted/foldyard.toml"),
+        ("header", "+++ tree/foldyard.toml"),
+        *(("add", f'+host = "h{i}.example"') for i in range(200)),
+    ]
 
     class _LongDrift(_UnadoptedDrift):
         label = "main"
         worktree = ""
 
-        def diff(self) -> str:
+        def diff_rows(self) -> list[configpin.DiffRow]:
             return long_diff
 
     monkeypatch.setattr(devmode, "workspaces", _two_workspaces)
@@ -3101,7 +3287,7 @@ async def test_the_adopt_modal_still_answers_when_there_is_no_diff_to_focus(monk
     ups, adopted = [], []
     monkeypatch.setattr(devmode, "workspaces", _two_workspaces)
     monkeypatch.setattr(devmode, "box_up", lambda name: ups.append(name) or (0, "box up"))
-    monkeypatch.setattr(tui.configpin, "inspect", lambda cfg: _UnadoptedDrift())  # diff() == ""
+    monkeypatch.setattr(tui.configpin, "inspect", lambda cfg: _UnadoptedDrift())  # no diff rows
     monkeypatch.setattr(
         tui.configpin, "adopt", lambda cfg, **_kw: adopted.append(cfg) or _CleanDrift()
     )
@@ -3132,8 +3318,12 @@ async def test_the_adopt_modal_lists_the_config_when_there_is_no_baseline(monkey
         label = "main"
         worktree = ""
 
-        def diff(self) -> str:
-            return "--- adopted/foldyard.toml  (absent)\n+++ tree/foldyard.toml\n+[proxy]"
+        def diff_rows(self) -> list[configpin.DiffRow]:
+            return [
+                ("header", "--- adopted/foldyard.toml  (absent)"),
+                ("header", "+++ tree/foldyard.toml"),
+                ("add", "+[proxy]"),
+            ]
 
     monkeypatch.setattr(devmode, "workspaces", _two_workspaces)
     monkeypatch.setattr(devmode, "box_up", lambda name: (0, "box up"))
@@ -3234,3 +3424,400 @@ async def test_refresh_panels_survives_a_partly_detached_wall_pane(monkeypatch):
         # present, so the early-out doesn't fire, and the next line used to explode.
         assert app.query("#network-manage")
         app.refresh_panels()
+
+
+# ── a worktree dir the box made: listed, highlighted, never the TUI's end ─────
+
+
+async def test_highlighting_a_box_made_worktree_card_reads_mains_state(monkeypatch, tmp_path):
+    """A directory the box made under the worktrees root is a card (unregistered: shown, never
+    read). Highlighting it binds its config for the Mode tab and the panels, and that config named
+    the project after the DIRECTORY — so a name that isn't a plain one raised SystemExit out of the
+    highlight and took the TUI down, and a plain one pointed the card at `~/.foldyard/<that name>/`
+    (another project's, if the box picked one). It is named for main now, whatever it is called."""
+    main = tmp_path / "repo"
+    main.mkdir()
+    (main / "foldyard.toml").write_text('[project]\nname = "p"\n')
+    stray = tmp_path / "repo-worktrees" / "bad name"
+    stray.mkdir(parents=True)
+    (stray / ".git").write_text("gitdir: /nowhere\n")
+    monkeypatch.setattr(devmode, "main_repo", lambda: main)
+    monkeypatch.setattr(devmode, "in_box", lambda: False)
+    monkeypatch.setattr(config, "worktrees_root", lambda _base: tmp_path / "repo-worktrees")
+    monkeypatch.setattr(devmode, "probe", lambda port: False)
+    monkeypatch.delenv("FOLDYARD_STATE_DIR", raising=False)
+    monkeypatch.delenv("FOLDYARD_MODE_FILE", raising=False)
+    cards = [
+        {**_two_workspaces()[0], "project": "p", "path": str(main)},
+        {"name": "bad name", "path": str(stray), "project": "p-bad name", "registered": False,
+         "branch": "", "app_port": None, "containers": 0, "devbox": False},
+    ]  # fmt: skip
+    monkeypatch.setattr(devmode, "workspaces", lambda: cards)
+    async with tui.DevModeTui().run_test() as pilot:
+        await pilot.pause()
+        app = cast(tui.DevModeTui, pilot.app)
+        app.query_one("#workspaces", tui.WorkspaceList).index = 1
+        await pilot.pause()
+        app.refresh_mode()
+        app.refresh_panels()
+        await pilot.pause()
+        assert app.is_running
+        assert app.sub_title.startswith("bad name  ·  ")
+        assert app.sub_title.endswith("/.foldyard/p/worktrees/bad name/dev-mode.json")
+
+
+# ── box-chosen text reaches the screen inert ─────────────────────────────────────────
+# The box can name a directory under the worktrees root (a card, unregistered), a branch, a
+# request path or User-Agent, an env var in its image, and every string of an adopted
+# foldyard.toml. On a markup surface `[@click=app.screenshot('rc','\x2fp')]` is a click that writes
+# a file at a path of the box's choosing; on any surface ESC / C1 / bidi controls drive the
+# terminal (OSC 52 writes the clipboard). Each test renders through the real widget, then reads
+# back what it shows: the literal text, no action span, nothing a terminal would act on.
+
+# Every class at once: an action tag, an OSC 52 clipboard write, a C1 CSI and a bidi override.
+_EVIL = "[@click=app.screenshot('rc','\\x2fp')]x\x1b]52;c;aGk=\x07\x9b2J\u202e"
+_EVIL_SHOWN = "[@click=app.screenshot('rc','\\x2fp')]x"  # what must read as text
+
+
+def _assert_inert(shown, literal: str = _EVIL_SHOWN) -> None:
+    """``shown`` (a Textual Content or a Rich Text) holds nothing a terminal acts on, no action
+    span, and still shows the box's text (``literal``) as it is."""
+    assert all(c.isprintable() or c in "\n\t" for c in shown.plain), repr(shown.plain)
+    assert not any("@" in str(span.style) for span in shown.spans), shown.spans
+    assert literal in shown.plain, shown.plain
+
+
+def _evil_workspaces():
+    ws = _two_workspaces()
+    ws[1].update(
+        name=_EVIL,
+        path=f"/repo-wt/{_EVIL}",
+        project=f"proj-{_EVIL}",
+        branch=f"wt/{_EVIL}",
+        devbox=True,
+    )
+    return ws
+
+
+async def test_a_box_made_worktree_name_shows_as_text_on_its_card_and_hint(monkeypatch):
+    monkeypatch.setattr(devmode, "workspaces", _evil_workspaces)
+    # Unstubbed, an unregistered card's config names the project after its directory, and
+    # `config.project()` refuses this one (SystemExit): a separate matter, not this test's.
+    monkeypatch.setattr(
+        devmode,
+        "worktree_config",
+        lambda wt: config.Config(repo_root=config.repo_root(), worktree=wt, toml={}),
+    )
+    # An env var name read from the box's image, in the drift hint under that card.
+    monkeypatch.setattr(
+        devmode, "_box_env_hint", lambda project=None: devmode._box_env_hint_text([_EVIL])
+    )
+    async with tui.DevModeTui().run_test() as pilot:
+        await pilot.pause()
+        app = cast(tui.DevModeTui, pilot.app)
+        lv = app.query_one("#workspaces", tui.WorkspaceList)
+        lv.index = 1
+        await pilot.pause()
+        hint = app.query_one("#ws-hint", tui.Static)
+        _assert_inert(hint.render())  # "checking the devbox env…", named
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert "out of date" in _text(hint)
+        _assert_inert(hint.render())
+        card = list(lv.query(tui.WorkspaceCard))[1]
+        _assert_inert(card.query_one(tui.Static).render())
+        assert app.sub_title.isprintable()
+
+
+async def test_a_box_made_worktree_name_and_output_show_as_text_in_notifications(monkeypatch):
+    monkeypatch.setattr(devmode, "workspaces", _evil_workspaces)
+    monkeypatch.setattr(devmode, "box_up", lambda name: (1, f"build said {_EVIL}"))
+    async with tui.DevModeTui().run_test() as pilot:
+        await pilot.pause()
+        app = cast(tui.DevModeTui, pilot.app)
+        app._run_devbox(_evil_workspaces()[1], "up")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        shown = [
+            Content.from_markup(n.message) if n.markup else Content(n.message)
+            for n in app._notifications
+        ]
+    assert len(shown) == 2  # "starting …" and the failure, its output's last line included
+    for content in shown:
+        _assert_inert(content)
+    assert "build said" in shown[1].plain
+
+
+def _evil_net_tree():
+    """A Network Log host as the proxy plugin draws it, from requests the box sent: its path,
+    User-Agent and the upstream's error body. Markup is escaped plugin-side; nothing else is."""
+    from rich.markup import escape
+
+    from foldyard.plugins import proxy
+
+    rows = [
+        {"ts": "t1", "method": "GET", "host": _GCS, "path": "/" + _EVIL, "status": 200},
+        {"ts": "t2", "method": "GET", "host": _GCS, "path": "/x", "status": 502,
+         "error_body": _EVIL},
+        {"ts": "t3", "method": "GET", "host": _GCS, "path": "/y", "would_block": True,
+         "ua": _EVIL},
+    ]  # fmt: skip
+    return plugins.PanelTree(
+        summary=f"[b]1 host[/b] {escape(_EVIL)}",
+        groups=[
+            plugins.PanelGroup(
+                key=_GCS,
+                label=f"[b]{_GCS}[/b] {escape(_EVIL)}",
+                children=[proxy._net_leaf(r, escape) for r in rows],
+                rows=list(rows),
+            )
+        ],
+    )
+
+
+async def test_the_network_log_shows_a_requests_path_ua_and_error_as_text(monkeypatch):
+    monkeypatch.setattr(
+        tui, "registry", lambda: _panel_registry(_NetworkPanelPlugin(_evil_net_tree))
+    )
+    async with tui.DevModeTui().run_test() as pilot:
+        await pilot.pause()
+        app = cast(tui.DevModeTui, pilot.app)
+        app.refresh_panels()
+        tree = app.query_one("#network-tree", tui.Tree)
+        host = tree.root.children[0]
+        _assert_inert(host.label)
+        assert len(host.children) == 3
+        for leaf in host.children:
+            _assert_inert(leaf.label)
+        _assert_inert(app.query_one("#network-summary", tui.Static).render())
+
+
+async def test_a_table_panels_cells_and_summary_show_as_text(monkeypatch):
+    from rich.markup import escape
+    from textual.widgets._data_table import default_cell_formatter
+
+    class _Evil(_PanelPlugin):
+        def tui_panels(self):
+            data = plugins.PanelData(f"sum {escape(_EVIL)}", [(escape(_EVIL), "1")])
+            return [plugins.TuiPanel("demo", "Demo", ("k", "v"), refresh=lambda: data)]
+
+    monkeypatch.setattr(tui, "registry", lambda: _panel_registry(_Evil()))
+    async with tui.DevModeTui().run_test() as pilot:
+        await pilot.pause()
+        app = cast(tui.DevModeTui, pilot.app)
+        table = app.query_one("#demo-table", tui.DataTable)
+        _assert_inert(cast(Text, default_cell_formatter(table.get_row_at(0)[0])))
+        _assert_inert(app.query_one("#demo-summary", tui.Static).render())
+
+
+async def test_a_recommended_hosts_why_shows_as_text_in_the_wall_pane(monkeypatch):
+    from textual.widgets._data_table import default_cell_formatter
+
+    monkeypatch.setattr(
+        tui, "registry", lambda: _panel_registry(_NetworkPanelPlugin(_blocked_tree))
+    )
+    _stub_wall(monkeypatch, pending=[{"host": "unpkg.com", "why": _EVIL}])
+    async with tui.DevModeTui().run_test() as pilot:
+        await pilot.pause()
+        app = cast(tui.DevModeTui, pilot.app)
+        app.refresh_panels()
+        table = app.query_one("#network-manage", tui.DataTable)
+        _assert_inert(cast(Text, default_cell_formatter(table.get_row_at(0)[2])))
+        assert app._manage_keys == [("rec", "unpkg.com")]  # the key is the data, untouched
+
+
+@pytest.mark.parametrize("focused", [False, True])
+async def test_a_switch_blurb_from_config_shows_as_text_in_its_status(monkeypatch, focused):
+    # An [[inject]] row's label becomes its switch's blurb: adopted config, so the box's text.
+    real = devmode.mode_blurb
+
+    def blurbs():
+        return {**real(), ("github", "off"): _EVIL}
+
+    monkeypatch.setattr(devmode, "mode_blurb", blurbs)
+    async with tui.DevModeTui().run_test() as pilot:
+        await pilot.pause()
+        app = cast(tui.DevModeTui, pilot.app)
+        row = next(r for r in app.query(tui.AxisRow) if r.axis == "github")
+        if focused:  # the preview line, for the button under the cursor
+            row.button("off").focus()
+            await pilot.pause()
+        app.refresh_mode()
+        _assert_inert(row.query_one(".axis-status", tui.Static).render())
+
+
+async def test_the_host_log_pane_shows_the_supervisor_log_as_text(monkeypatch, tmp_path):
+    # The supervisor logs box-chosen names (a worktree dir it saw) verbatim.
+    monkeypatch.setattr(devmode, "daemon_status", lambda mode: {})
+    monkeypatch.setattr(tui.config, "supervisor_log_file", lambda: tmp_path / "host-supervisor.log")
+    (tmp_path / "host-supervisor.log").write_text(f"[host] one\n[host] saw {_EVIL}\tend\n")
+    async with tui.DevModeTui().run_test() as pilot:
+        app = cast(tui.DevModeTui, pilot.app)
+        app._render_host_log()
+        shown = cast(Content, app.query_one("#host-log", tui.Static).render())
+    _assert_inert(shown)
+    assert "[host] one\n" in shown.plain and "\tend" in shown.plain  # lines and tabs are layout
+
+
+def test_the_doctor_and_its_command_log_show_osc_sequences_as_text():
+    # `_strip_ansi` takes CSI colour codes only; an OSC (or a C1 control) went through.
+    rows = [("fail", "worktrees", f"unregistered: {_EVIL}")]
+    _assert_inert(tui._doctor_text("deep", rows, 0))
+    entries = [{"cmd": f"git -C /wt/{_EVIL} status", "rc": 1, "out": f"fatal: {_EVIL}\nline 2"}]
+    _assert_inert(tui._cmd_log_text(entries))
+
+
+# Names Textual's own markup parser reads where Rich's `escape` doesn't reach — a space before the
+# action, a `[` inside the tag — and names it can't parse at all, which raised on mount and left
+# `fy tui` unusable while the directory existed. A trailing backslash showed doubled.
+_TEXTUAL_TRAPS = [
+    "[ @click=app.screenshot('pwn.svg','\\x2fp')]AAAA",
+    "[@click=app.screenshot('x[.svg','\\x2fp')]BBBB",
+    "x[/",
+    "[ a]",
+    "[ $a]",
+    "[@click=app.quit()[]",
+    "x\\",
+]
+
+
+@pytest.mark.parametrize("name", _TEXTUAL_TRAPS)
+async def test_a_worktree_name_textual_would_parse_shows_as_its_text(monkeypatch, name):
+    def spaces():
+        ws = _two_workspaces()
+        ws[1].update(name=name, path=f"/repo-wt/{name}", branch=name, devbox=True)
+        return ws
+
+    monkeypatch.setattr(devmode, "workspaces", spaces)
+    monkeypatch.setattr(
+        devmode,
+        "worktree_config",
+        lambda wt: config.Config(repo_root=config.repo_root(), worktree=wt, toml={}),
+    )
+    monkeypatch.setattr(
+        devmode, "_box_env_hint", lambda project=None: devmode._box_env_hint_text([name])
+    )
+    monkeypatch.setattr(devmode, "box_up", lambda _name: (1, f"failed at {name}"))
+    async with tui.DevModeTui().run_test() as pilot:
+        await pilot.pause()
+        app = cast(tui.DevModeTui, pilot.app)
+        lv = app.query_one("#workspaces", tui.WorkspaceList)
+        lv.index = 1
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        card = cast(Content, list(lv.query(tui.WorkspaceCard))[1].query_one(tui.Static).render())
+        _assert_inert(card, f"{name}  {name}\n")
+        assert card.plain.endswith(f"/repo-wt/{name}")
+        hint = cast(Content, app.query_one("#ws-hint", tui.Static).render())
+        _assert_inert(hint, f"{name}: ⚠ dev box env out of date ({name})")
+        app._run_devbox(spaces()[1], "up")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        toasts = list(app._notifications)
+    assert [n.markup for n in toasts] == [False, False]
+    assert f"for '{name}'" in toasts[0].message and f"failed at {name}" in toasts[1].message
+
+
+async def test_a_daemons_label_from_config_shows_as_text_in_the_host_status(monkeypatch):
+    # The egress proxy's label names each [[inject]] row by its label: adopted config.
+    label = "[ @click=app.screenshot('pwn.svg','\\x2fp')]tok\x1b]52;c;aGk=\x07 [/b]"
+    daemons = {"egress-proxy": {"up": True, "label": label, "port": 8088}}
+    async with tui.DevModeTui().run_test() as pilot:
+        app = cast(tui.DevModeTui, pilot.app)
+        app._render_host_status(daemons)
+        shown = cast(Content, app.query_one("#host-status", tui.Static).render())
+    _assert_inert(shown, "[ @click=app.screenshot('pwn.svg','\\x2fp')]tok\\x1b]52;c;aGk=")
+    assert "[/b] :8088 ● up" in shown.plain
+
+
+async def test_a_table_panel_takes_a_cell_that_isnt_a_string(monkeypatch):
+    # A third-party plugin's cell may be a number; the 1s timer must not raise on it.
+    class _Ints(_PanelPlugin):
+        def tui_panels(self):
+            data = plugins.PanelData("s", [cast("tuple[str, ...]", ("a", 3))])
+            return [plugins.TuiPanel("demo", "Demo", ("k", "v"), refresh=lambda: data)]
+
+    monkeypatch.setattr(tui, "registry", lambda: _panel_registry(_Ints()))
+    async with tui.DevModeTui().run_test() as pilot:
+        await pilot.pause()
+        app = cast(tui.DevModeTui, pilot.app)
+        app.refresh_panels()
+        assert app.query_one("#demo-table", tui.DataTable).get_row_at(0) == ["a", "3"]
+
+
+@pytest.mark.parametrize("label", _TEXTUAL_TRAPS)
+async def test_a_secrets_label_shows_as_text_when_the_entry_doesnt_match(label):
+    # A [[secret]] label is adopted config; a wrong-shaped paste names it in the dialog's hint.
+    from foldyard.plugins import Secret
+
+    secret = Secret(var="TOK", label=label, how="", pattern="ghp_*")
+    async with tui.DevModeTui().run_test() as pilot:
+        screen = tui.SecretScreen(secret)
+        pilot.app.push_screen(screen)
+        await pilot.pause()
+        for ch in "nope":
+            await pilot.press(ch)
+        await pilot.press("enter")
+        await pilot.pause()
+        hint = cast(Content, screen.query_one("#sec-hint", tui.Static).render())
+    _assert_inert(hint, f"✗ that doesn't look like {label} — nothing stored")
+
+
+@pytest.mark.parametrize("typed", _TEXTUAL_TRAPS)
+async def test_a_new_branch_name_shows_as_text_in_the_pickers_hint(monkeypatch, typed):
+    monkeypatch.setattr(devmode, "branches", lambda: ["main"])
+    async with tui.DevModeTui().run_test() as pilot:
+        screen = tui.NewWorktreeScreen()
+        pilot.app.push_screen(screen)
+        await pilot.pause()
+        screen._refilter(typed)
+        hint = cast(Content, screen.query_one("#wt-hint", tui.Static).render())
+    _assert_inert(hint, f"enter creates new branch {typed}")
+
+
+def _unregistered_feat():
+    ws = _two_workspaces()
+    ws[1]["registered"] = False  # a checkout dir the host has no record of: the box's
+    ws[1]["app_port"] = None
+    return ws
+
+
+async def test_an_unregistered_card_offers_no_launch_and_reads_nothing_from_it(monkeypatch):
+    monkeypatch.setattr(devmode, "workspaces", _unregistered_feat)
+    monkeypatch.setattr(
+        devmode,
+        "worktree_config",
+        lambda wt: config.Config(repo_root=config.repo_root(), worktree=wt, toml={}),
+    )
+    read: list = []
+    real = configpin.inspect
+
+    def spy(cfg):  # the doctor inspects main's config; feat's must never be read
+        if cfg.worktree == "feat":
+            read.append(cfg)
+        return real(cfg)
+
+    monkeypatch.setattr(configpin, "inspect", spy)
+    ups: list = []
+    monkeypatch.setattr(devmode, "box_up", lambda name: ups.append(name) or (0, ""))
+    async with tui.DevModeTui().run_test() as pilot:
+        await pilot.pause()
+        app = cast(tui.DevModeTui, pilot.app)
+        lv = app.query_one("#workspaces", tui.WorkspaceList)
+        lv.focus()
+        lv.index = 1
+        await pilot.pause()
+        for action in ("toggle_devbox", "recreate_devbox", "open_code", "open_browser"):
+            assert lv.check_action(action, ()) is False, action
+        assert lv.check_action("remove_worktree", ()) is True  # the CLI removes such a dir
+        await pilot.press("d")
+        await pilot.pause()
+        # The key is gone; a caller that gets past it is refused before anything is read.
+        notes: list[str] = []
+        monkeypatch.setattr(app, "notify", lambda msg, **_k: notes.append(str(msg)))
+        app._start_devbox(_unregistered_feat()[1])
+        await app.workers.wait_for_complete()
+    assert read == [] and ups == []
+    assert notes and "isn't registered with your computer" in notes[0]
+    assert "`fy worktree add feat`" in notes[0]

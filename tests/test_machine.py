@@ -80,7 +80,7 @@ class FakeBackend:
         self.calls.append(f"reap:{name}")
         return list(self._orphans)
 
-    def start(self, name, prefix=()):
+    def start(self, name, prefix=(), wait=None):
         self.calls.append(f"start:{name}" + (f" under {' '.join(prefix)}" if prefix else ""))
         self._state = "running"
         self._responsive = self._revives
@@ -506,6 +506,23 @@ def test_delete_stops_the_supervisor_after_removing_the_vm(fake, monkeypatch, tm
     assert stopped == [True]
 
 
+def test_delete_drops_an_upgrade_context_left_for_the_vm_it_removes(fake, monkeypatch, tmp_path):
+    # `fy machine upgrade`'s saved context belongs to the VM: with it gone, a later upgrade would
+    # otherwise refuse forever over a record the new VM never had.
+    from foldyard import upgrade
+
+    monkeypatch.setenv("FOLDYARD_STATE_DIR", str(tmp_path / "state"))
+    ctx = upgrade.context_path("homelab")
+    ctx.parent.mkdir(parents=True)
+    ctx.write_text("{}")
+    be = fake()
+    be._exists = True
+    be._state = "stopped"
+    monkeypatch.setattr(machine, "_stop_host_supervisor", lambda: True)
+    assert machine.delete(assume_yes=True) == 0
+    assert not ctx.exists()
+
+
 # ── recreate: refuses where there's no VM to recreate ──────────────────────────────────
 
 
@@ -625,6 +642,28 @@ def test_provision_script_caps_the_journal_as_root_at_boot(lima_env):
     assert f"SystemMaxUse={guestlog.JOURNAL_MAX_USE}" in script
     assert "/etc/systemd/journald.conf.d/50-foldyard-cap.conf" in script
     assert "sudo" not in script.split("# 2. The firewall script")[0].split("# 1b.")[-1]
+
+
+def test_provision_script_releases_shared_files_before_the_wall_is_applied(lima_env, monkeypatch):
+    from foldyard import guestfiles
+
+    _, _, set_wall, _ = lima_env
+    set_wall(False)
+    monkeypatch.setattr(machine.config, "machine_release_files", lambda: 60)
+    script = machine.guest_provision_script()
+    assert f"echo 60 >{guestfiles.KNOB}" in script
+    # Reported last: whatever this step does, the state line the host fails closed on follows it.
+    assert script.index(guestfiles.KNOB) < script.index("# 4. Report, LAST")
+
+
+def test_provision_id_changes_with_release_files(lima_env, monkeypatch):
+    _, _, set_wall, _ = lima_env
+    set_wall(False)
+    ids = set()
+    for seconds in (0, 60, 300):
+        monkeypatch.setattr(machine.config, "machine_release_files", lambda s=seconds: s)
+        ids.add(machine.provision_id())
+    assert len(ids) == 3
 
 
 def test_provision_script_wall_off_still_drops_the_sudo_grant(lima_env):
@@ -1354,11 +1393,20 @@ def test_ensure_wall_off_does_not_require_the_rootful_socket_masked(lima_env, tm
     assert be.calls == []
 
 
-def test_recreate_provisions_the_fresh_machine_before_its_first_boot(lima_env, tmp_path):
+def test_recreate_provisions_the_fresh_machine_before_its_first_boot(
+    lima_env, tmp_path, monkeypatch
+):
+    from foldyard import upgrade
+
     be, _guest, set_wall, guest_ok = lima_env
     set_wall(True)
     guest_ok()
+    monkeypatch.setenv("FOLDYARD_STATE_DIR", str(tmp_path / "state"))
+    ctx = upgrade.context_path("homelab")
+    ctx.parent.mkdir(parents=True)
+    ctx.write_text("{}")
     assert machine.recreate(tmp_path / "repo", tmp_path / "repo-wt", assume_yes=True) == 0
+    assert not ctx.exists()  # an upgrade's context goes with the VM it was for
     assert be.calls == [
         "stop:homelab",
         "remove:homelab",
@@ -1366,6 +1414,25 @@ def test_recreate_provisions_the_fresh_machine_before_its_first_boot(lima_env, t
         f"provision:{machine.provision_id()}",
         "start:homelab",
     ]
+
+
+def test_recreate_stops_and_keeps_the_upgrade_context_when_the_old_vm_wont_go(
+    lima_env, tmp_path, monkeypatch
+):
+    # The old VM survives a failed remove, so its upgrade's context still belongs to it, and a
+    # create over it would only fail.
+    from foldyard import upgrade
+
+    be, _guest, _set_wall, guest_ok = lima_env
+    guest_ok()
+    monkeypatch.setenv("FOLDYARD_STATE_DIR", str(tmp_path / "state"))
+    ctx = upgrade.context_path("homelab")
+    ctx.parent.mkdir(parents=True)
+    ctx.write_text("{}")
+    monkeypatch.setattr(be, "remove", lambda name: be.calls.append(f"remove:{name}") and False)
+    assert machine.recreate(tmp_path / "repo", tmp_path / "repo-wt", assume_yes=True) == 1
+    assert ctx.exists()
+    assert be.calls == ["stop:homelab", "remove:homelab"]
 
 
 def test_wall_asset_script_shape():

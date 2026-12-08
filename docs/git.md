@@ -186,9 +186,32 @@ then saves the result on a ref and deletes the checkout.
 
 For parallel work, make a worktree on your computer with `fy worktree add <name>`: its own checkout
 and branch (`wt/<name>` by default, forked from the trunk), its own box, stack, mode and ports, all
-in the one VM. `fy worktree add` runs only on your computer and refuses in a box. For a small change
-that needs none of that, an agent can make a plain git worktree in its box instead: see
-[quick worktrees in a box](#quick-worktrees-in-a-box).
+in the one VM and the one project: its name, state and VM are main's, whatever its own
+`foldyard.toml` says
+([configuration](./configuration.md#the-adopted-config-what-the-host-actually-runs)). Run in a box,
+`fy worktree add` makes one with no stack of its own: see
+[worktrees a box makes](#worktrees-a-box-makes).
+
+A worktree made with plain `git worktree add` outside the worktrees root isn't an fy worktree, and
+neither is one Claude Code makes under `.claude/worktrees/`. You can go on using one with git, but
+fy doesn't act in it: on your computer every `fy` project verb run there refuses and names your main
+checkout, and `fy worktree add` won't make a worktree on a branch one has checked out. The one
+exception is `fy box exec` in a worktree inside your main checkout, as Claude Code's are: it runs in
+main's box, which sees that path as it is, so the git hooks a commit there runs still check it in
+the box (with `--skip-if-down`, a down box skips them as ever). Main's box is the one it runs in,
+whatever `WORKTREE` or `FOLDYARD_REPO` says. To bring one under fy, move it into the worktrees root
+(`git worktree move`) and run `fy worktree add <name>`, which registers it after asking.
+
+Your computer tells which project, and which checkout of it, a directory belongs to by its own
+records, never by what git or a `foldyard.toml` there says: the box can write those. The records are
+the main checkouts you adopted, each one's registered worktrees, and each one's worktrees root where
+that root is the project's own. Walking up from where `fy` runs, the nearest one decides; anything
+the box wrote in between only makes fy refuse. So a registered worktree whose `.git` is missing,
+emptied or pointing elsewhere is refused (`git worktree repair <path>`, run in main, mends it), and
+so is a repository made inside a checkout, the worktrees root itself, a directory two projects'
+roots both claim until one registers it, and a path you reached through a link that leads somewhere
+the path doesn't say. `WORKTREE=<name>` only picks which registered worktree to act on; it doesn't
+skip any of this.
 
 Your computer runs each checkout's *adopted* `foldyard.toml`, never the working tree
 ([configuration](./configuration.md#the-adopted-config-what-the-host-actually-runs)), so
@@ -203,7 +226,9 @@ worktree's config is adopted for the first time, main's keyless `claude`/`codex`
 copied into the worktree, so its box can use them from the start. That happens wherever the first
 adoption is: at `fy worktree add`, at the prompt from `WORKTREE=<name> fy box up` or `fy up`, from
 `WORKTREE=<name> fy config adopt`, or in the TUI. Only modes main has on are copied, never one the
-worktree's mode already sets, and a later adoption copies nothing.
+worktree's mode already sets. A later adoption copies an agent's mode only when it's the one that
+first gives that agent a `keyless`: a worktree adopted before it had main's `foldyard.local.toml`
+gets the modes once the file arrives. Any other later adoption copies nothing.
 
 `fy worktree add <name> --box` then brings the worktree's box up, the same as running
 `WORKTREE=<name> fy box up`. If its config wasn't adopted it doesn't start the box, and says so.
@@ -222,19 +247,20 @@ box instead, without recreating it ("masked '<name>' in <box> without recreating
 them). Where it can't — a box under the gVisor posture, a rootful engine in the VM, a kernel older
 than Linux 5.12, or a dependency dir that's a symlink — it names the box and says why, and
 recreating that box masks it; `fy doctor`'s `box shadowing` row reports a box that still lacks one.
-Only worktrees registered with your computer are masked: one made with plain `git worktree add` is
-masked in no box, recreated or not, until `fy worktree add <name>` on your computer registers it (it
-asks first). The row lists those apart, with that fix.
+Only worktrees registered with your computer are masked: a
+[worktree a box made](#worktrees-a-box-makes) has volumes instead, and one made with plain
+`git worktree add` is masked in no box, recreated or not, until `fy worktree add <name>` on your
+computer registers it (it asks first). The row lists those apart, with that fix.
 
 `fy worktree remove <name>` takes down that worktree's box, stack and volumes, deletes the checkout
 and its adopted config, and keeps its branch, so a worktree added later under the same name starts
 with nothing adopted. A worktree with uncommitted work needs `--force`; that work is saved first on
 a ref in the main checkout (`refs/fy/removed/<name>-<time>`), and the command prints how to restore
-it. A worktree that holds another one, such as an agent's
-[quick worktree](#quick-worktrees-in-a-box) inside it, is refused before anything is taken down:
-deleting it would delete the one inside, uncommitted work and all, which neither git nor that save
-would notice. Remove the inner one first, from a box, with `git worktree remove <path>`; `--discard`
-removes both anyway, and git then lists the inner one as prunable until `git worktree prune`.
+it. A worktree that holds another one, such as one an agent's own worktree tool made under
+`.claude/worktrees/` inside it, is refused before anything is taken down: deleting it would delete
+the one inside, uncommitted work and all, which neither git nor that save would notice. Remove the
+inner one first, from a box, with `git worktree remove <path>`; `--discard` removes both anyway, and
+git then lists the inner one as prunable until `git worktree prune`.
 
 Uncommitted work here means files that differ from the worktree's last commit once everything is
 unstaged: changed, deleted or untracked files that aren't gitignored, and changes inside a
@@ -253,39 +279,60 @@ the worktree matters, `--discard` removes it without checking or saving anything
 submodules still needs `--force` as well, as without `--discard`). If the check or the save fails,
 the worktree is kept.
 
-### Quick worktrees in a box
+### Worktrees a box makes
 
-A small change that needs no stack (a fix, a doc edit, a review branch) doesn't need its own box. An
-agent can make a plain git worktree from its box, under `.claude/worktrees/` in the checkout, which
-is where Claude Code puts its own:
+A change that needs no stack of its own (a fix, a doc edit, a review branch, unit tests) doesn't
+need its own box. Run in a box, `fy worktree add` makes a worktree with nobody on your computer:
 
 ```bash
-git worktree add --no-track -b <branch> .claude/worktrees/<name> [<start>]
-# … edit, commit …
-git worktree remove .claude/worktrees/<name>
+fy worktree add <name> [<branch>]       # branch: wt/<name>, off the default branch, untracked
+# … edit, install, test, commit …
+fy worktree remove <name>               # in the box: its checkout and volumes; the branch stays
 ```
 
-`--no-track` matters when `<start>` is a remote branch such as `origin/main`: without it the new
-branch tracks that branch, so a later `git push` can head for `main` instead of a branch of its own.
-`fy worktree add` passes it for the same reason.
+Uncommitted work keeps it, as on your computer: `--force` saves that on `refs/fy/removed/` first.
 
-Git records a worktree's path in the shared `.git`, so the path must be the same on both sides,
-which holds only inside the checkout. Never make one outside it (`/tmp`, your home in the box): your
-computer can't see that path, so a `git worktree prune` there, or in time git's own garbage
-collection, deletes its record and breaks it in the box. Never make one in the worktrees root
-either: that's where `fy worktree add` puts the worktrees your computer registers, and `fy doctor`
-lists anything else there as unregistered. And don't run `git worktree prune` in a box, which
-deletes the record of any worktree made somewhere the box can't see.
+In a box, `fy worktree remove` takes one that a box made, and also one made with plain
+`git worktree add` (before boxes could make their own, say), as long as it's in the worktrees root
+and your computer never registered it. It refuses a registered one, which has a box, a stack and
+adopted config on your computer, and says to run the command there. The box knows which is which
+from a list your computer publishes in the [to-box](./configuration.md#what-the-vm-mounts); with no
+list to read, it refuses a plain one too and says so. `fy worktree list` in the box shows each:
+`(made in a box)`, `(not registered)` or `(registered on your computer)`.
 
-`.claude/worktrees/` must be ignored, or main's `git status` lists each one: `fy init` adds it to
-the `.gitignore` block it manages, and `.git/info/exclude` works too. Your computer sees the branch
-and its commits at once, and `git status` there agrees with the box's.
+It is an ordinary git worktree in the worktrees root, beside those made on your computer. Your
+computer sees the files, the branch and its commits at once. Its dependency dirs
+(`[box].shadow_volumes`) are volumes in the box that made it, so an install runs at VM-disk speed
+and those dirs stay off your computer's disk (whatever else it writes, a lockfile say, is in the
+checkout). They are mounted before the repo's post-checkout hook runs, so a hook that installs is
+covered too.
 
-A quick worktree has none of what `fy worktree add` sets up: no box, stack, mode, ports or adopted
-config of its own, and no volumes over its dependency dirs. So an install in it writes onto your
-computer's disk, with paths only the box can run. Keep it in the box instead, for example
-`UV_PROJECT_ENVIRONMENT=/tmp/<name>-venv uv sync`. When the change needs a stack or its own
-installs, ask for a `fy worktree add` on your computer.
+The volumes go into the running box through a one-off container that shares only the box's own
+processes and has three capabilities and no network; foldyard prints the command. Nothing runs on
+your computer. A restart of the box or the VM drops the mounts and keeps the volumes: the box mounts
+its own again as it starts, and so do `fy box up` and `fy worktree add <name>`. Until then each dir
+is read-only and empty, which stops npm, uv and pnpm's hoisted linker from installing onto your
+computer's disk. It is a safety net only: pnpm's isolated linker replaces the dir, and the box's
+root can. Under the gVisor posture nothing can be mounted, so it stays that way: edit and commit
+there, and to install, ask for `fy worktree add <name> --box` on your computer and install in the
+box it makes.
+
+What it doesn't have is a stack, ports, a mode or adopted config. Commands in it run in the box that
+made it, under that box's mode, and `fy up` there is refused. To give it those, run the same command
+on your computer, which registers it: `fy worktree add <name> --box`. Do it with `--box`, or say yes
+when it offers to start its box: once it's registered, its dependency dirs are read-only in every
+other box, so a session that was using it there can edit and commit but not install or run its tools
+(a git hook that needs them is skipped or fails). It goes on in the worktree's own box:
+`WORKTREE=<name> fy box exec '<command>'` from any box, or `WORKTREE=<name> fy box shell`. Its new
+box finds the dependency volumes as they are, and the box that made it then sees them read-only,
+like any other registered worktree's. Registering gives it main's adopted `foldyard.local.toml` if
+it has none, but doesn't run `[project].worktree_init`: `fy worktree init <name>` does.
+
+The box's git (foldyard's shim) says so if you reach for plain git instead. `git worktree add`
+outside the checkout, and `git worktree prune`, are refused with the command to use; one inside the
+checkout, where Claude Code's own worktree tool puts its (`.claude/worktrees/`, which `fy init`
+ignores), is made with a warning not to install there. That is a nudge, not a boundary:
+`FY_GIT_SHIM_OFF=1 git …` runs it anyway, and `[box] git_index_split = false` has no shim.
 
 ## What `fy doctor` checks
 

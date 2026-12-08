@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from foldyard import monitorlog
+from foldyard import monitorlog, monitorstore
 
 _PATH = Path(__file__).resolve().parents[1] / "src/foldyard/assets/monitor/relay.py"
 _spec = importlib.util.spec_from_file_location("fy_monitor_relay_for_log", _PATH)
@@ -970,6 +970,91 @@ def test_join_describes_connections_and_file_access():
     ]
 
 
+def _file_detail(function: str, *paths: str, ret: int | None = None):
+    # As Tetragon reports them: a dentry or path argument is a `path_arg`, a file a `file_arg`.
+    kind = "file_arg" if function == "security_file_truncate" else "path_arg"
+    e = ev(200, kind="process_kprobe", function_name=function,
+           args=[{kind: {"path": p}} for p in paths], ret=ret)  # fmt: skip
+    (got,) = monitorlog.attribute(_records(snap({200: [BOX]}), e), "fyex")
+    return got.kind, got.detail
+
+
+@pytest.mark.parametrize(
+    ("function", "paths", "detail"),
+    [
+        ("security_path_unlink", ("/etc", "/etc/x"), "unlink /etc/x"),
+        ("security_path_chroot", ("/tmp/fake",), "chroot /tmp/fake"),
+        ("security_path_chmod", ("/etc/x",), "chmod /etc/x"),
+        ("security_path_truncate", ("/etc/x",), "truncate /etc/x"),
+        ("security_file_truncate", ("/etc/x",), "truncate /etc/x"),
+        # the name that changed comes first, so `<operation> <path>` reads the same for all of them
+        (
+            "security_path_rename",
+            ("/tmp", "/tmp/a", "/etc", "/etc/x"),
+            "rename /etc/x (from /tmp/a)",
+        ),
+        ("security_path_link", ("/etc/x", "/tmp", "/tmp/hl"), "link /tmp/hl (to /etc/x)"),
+    ],
+)
+def test_a_file_change_that_isnt_a_write_is_a_file_event_with_its_path(function, paths, detail):
+    assert _file_detail(function, *paths) == ("file", detail)
+
+
+def test_a_refused_rename_says_so():
+    got = _file_detail("security_path_rename", "/tmp", "/tmp/a", "/etc", "/etc/x", ret=-13)
+    assert got == ("file", "rename /etc/x (from /tmp/a) → -13")
+
+
+@pytest.mark.parametrize(
+    ("function", "paths", "detail"),
+    [
+        # Tetragon resolves a name (a dentry) only up to the root of its own filesystem, so in a
+        # mount it reads as a path it isn't. As measured (v1.8.0, kernel 7.2):
+        (  # a volume at /opt
+            "security_path_unlink",
+            ("/opt/sub", "/home/u/volumes/v1/_data/sub/x"),
+            "unlink /opt/sub/x [/home/u/volumes/v1/_data/sub/x in its filesystem]",
+        ),
+        (  # /dev/shm, which any container can write: not the container's /etc
+            "security_path_link",
+            ("/etc/x", "/dev/shm/etc", "/etc/y"),
+            "link /dev/shm/etc/y (to /dev/shm/etc/x) [/etc/y in its filesystem]",
+        ),
+        (  # a process that chrooted to /tmp/fake
+            "security_path_rename",
+            ("/etc", "/tmp/fake/etc/a", "/etc", "/tmp/fake/etc/b"),
+            "rename /etc/b (from /etc/a) [/tmp/fake/etc/b in its filesystem]",
+        ),
+        # a link's other name is reported only within its filesystem: one outside what the new
+        # name's directory says about the mount is given as it is
+        (
+            "security_path_link",
+            ("/other/x", "/opt", "/home/u/v/_data/y"),
+            "link /opt/y (to /other/x in its filesystem) [/home/u/v/_data/y in its filesystem]",
+        ),
+        ("security_path_unlink", ("/", "/x"), "unlink /x"),
+        ("security_path_rename", ("/mnt", "/a", "/mnt", "/b"), "rename /mnt/b (from /mnt/a) [/b in its filesystem]"),
+    ],
+)  # fmt: skip
+def test_a_name_in_a_mount_is_the_path_its_process_used(function, paths, detail):
+    assert _file_detail(function, *paths) == ("file", detail)
+
+
+@pytest.mark.parametrize(
+    ("function", "paths"),
+    [
+        ("security_path_unlink", ()),
+        ("security_path_unlink", ("/etc",)),
+        ("security_path_rename", ("/etc", "/etc/x")),
+        ("security_path_link", ("/etc/x",)),
+        ("security_path_chroot", ()),
+    ],
+)
+def test_a_file_change_with_a_path_missing_is_still_a_file_event(function, paths):
+    what = function.removeprefix("security_path_")
+    assert _file_detail(function, *paths) == ("file", f"{what} {paths[-1] if paths else '?'}")
+
+
 # BashArena's firewall daemon reloading iptables, as Tetragon reports it: the parent hop and the
 # exec ids are what tell a container's own daemon from a command a session ran.
 _DAEMON = {"binary": "/bin/bash", "arguments": "/usr/local/bin/firewall-daemon", "pid": 41,
@@ -1030,6 +1115,39 @@ def test_show_prints_attributed_events_and_the_pull_state(monkeypatch, tmp_path,
     out = capsys.readouterr().out
     assert "main:fyex-devbox" in out and "unattributed" in out
     assert "claims" in out
+
+
+HOSTILE = "\x1b]0;owned\x07\x1b[2J\x9b31m\r\n12:00:00  vm  a faked line"
+
+
+def test_show_prints_the_boxs_text_as_text(monkeypatch, tmp_path, capsys):
+    # a program's name and arguments, and a container's, are whatever the box chose: none may move
+    # the cursor, set the title or start a line of its own in the operator's terminal
+    from foldyard import devmode
+
+    monkeypatch.setattr(monitorlog.config, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(monitorlog.config, "in_box", lambda: False)
+    monkeypatch.setattr(monitorlog.config, "project", lambda: "fyex")
+    monkeypatch.setattr(monitorlog.config, "project_prefix", lambda: "fyex")
+    hostile = ev(200, binary=HOSTILE)
+    hostile["e"]["process_exec"]["process"]["arguments"] = HOSTILE
+    crossing = ev(PODMAN_NS, binary="/bin/sh", parent={"ns": {"mnt": {"inum": 200}}})
+    stream = [snap({200: [BOX]}), entered(), hostile, crossing, snap({200: [BOX]})]
+    recs = [{**r, "boot": BOOT, "seq": i} for i, r in enumerate(stream)]
+    recs += [{"k": "engine", "containers": {BOX: {"name": HOSTILE}}},
+             {"k": "gap", "boot": BOOT, "seq": 5, "why": HOSTILE, "recv": 1.0}]  # fmt: skip
+    monitorlog._append(recs)
+    monitorlog.Cursor(pulled=1.0, path=f"{DIR}/000.jsonl", error=HOSTILE).save()
+    logged: list[str] = []
+    monitorlog.tell_crossing(logged.append, lambda title, body: logged.append(title + body))
+    assert monitorlog.show(limit=10) == 0
+    assert monitorlog.show(limit=10, since="1970-01-01") == 0
+    out = capsys.readouterr().out
+    assert "\\x1b" in out  # seen for what it is, not dropped
+    [row] = list(devmode._monitor_events_check())
+    for text in (*out.splitlines(), *logged, monitorlog.crossing_note(), row[2]):
+        assert text.isprintable(), repr(text)
+        assert not text.startswith("12:00:00  vm")
 
 
 def test_show_labels_what_isnt_a_container_and_a_crossing(monkeypatch, tmp_path, capsys):
@@ -1108,6 +1226,41 @@ def test_a_crossing_is_told_once_on_your_computer_and_again_for_a_new_boot(monke
                                                snap({200: [BOX]})])])  # fmt: skip
     tell()
     assert len(told) == 2
+
+
+def test_a_crossing_that_cannot_be_judged_is_told_too_and_again_once_it_is(monkeypatch, tmp_path):
+    # judging it keeps failing (a busy catalogue): silence would read as nothing happened
+    monkeypatch.setattr(monitorlog.config, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr(monitorlog.config, "project", lambda: "fyex")
+    told, logged = [], []
+
+    def tell(now: float):
+        monitorlog.tell_crossing(
+            logged.append, lambda title, body: told.append((title, body)), now=lambda: now
+        )
+
+    monitorlog.Cursor(path=f"{DIR}/000.jsonl").save()
+    crossing = ev(PODMAN_NS, binary="/bin/sh", parent={"ns": {"mnt": {"inum": 200}}})
+    stream = [snap({200: [BOX]}), entered(), crossing, ev(200), snap({200: [BOX]})]
+    late = 1000.0 + monitorstore.JUDGE_SECONDS
+    with monkeypatch.context() as busy:
+        busy.setattr(monitorstore.Catalogue, "judge", lambda self: 1 / 0)
+        monitorlog._append([{**r, "boot": BOOT, "seq": i, "recv": 1000.0}
+                            for i, r in enumerate(stream)])  # fmt: skip
+        tell(late - 1)  # the next pull usually judges it: not said yet
+        assert told == [] and monitorlog.crossing_note(now=late - 1) == ""
+        tell(late)
+        tell(late + 60)  # once
+        [(title, body)] = told
+        assert "may have crossed out of a container" in title and "couldn't be judged" in body
+        assert len(logged) == 1 and "may have crossed" in logged[0]
+        note = monitorlog.crossing_note(now=late)
+        assert "may have crossed out of a container" in note and "couldn't be judged" in note
+    with monitorstore.Catalogue.open() as cat:
+        cat.judge()
+    tell(late + 120)  # judged after all: told as what it is, named
+    assert len(told) == 2 and f"container {BOX[:12]}" in told[1][1]
+    assert "1 process crossed out" in monitorlog.crossing_note(now=late + 120)
 
 
 def test_the_pull_loop_tells_a_crossing_after_each_pull(monkeypatch):

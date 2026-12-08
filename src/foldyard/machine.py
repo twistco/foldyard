@@ -25,7 +25,17 @@ import sys
 import time
 from pathlib import Path
 
-from . import boxmounts, config, forwarder, guestlog, hostwall, monitor, podman_desktop, sandbox
+from . import (
+    boxmounts,
+    config,
+    forwarder,
+    guestfiles,
+    guestlog,
+    hostwall,
+    monitor,
+    podman_desktop,
+    sandbox,
+)
 from .machine_backend import LimaBackend, Mount, retired_block, unavailable_block
 
 MACHINE = config.machine_name()
@@ -329,7 +339,9 @@ def _note_host_wall_install() -> None:
 # no path to VM-root; (2) installs or removes the nftables wall (`machine-wall.sh`, embedded and
 # root-owned in the guest — never read from the repo mount); (3) links ENGINE_SOCK_IN_VM to the
 # VM user's engine socket (the gVisor filter's under that posture); (4) writes what it applied
-# to /run/fy-wall/state, world-readable, so the host can check without root.
+# to /run/fy-wall/state, world-readable, so the host can check without root. Two pieces of
+# housekeeping that need root ride along: the journal cap (guestlog.py) and letting go of shared
+# files (guestfiles.py).
 #
 # The host therefore never runs `sudo` in the guest: it records the script while the VM is
 # STOPPED (`limactl edit` refuses a running one) and reads the guest's report after boot. A
@@ -484,6 +496,7 @@ def _render_provisioning() -> tuple[str, str]:
         .replace("@@ENGINE_SOCK@@", _engine_sock_name())
         .replace("@@WANT@@", _provision_want())
         .replace("@@JOURNAL@@", guestlog.journal_snippet().strip("\n"))
+        .replace("@@RELEASE_FILES@@", guestfiles.release_snippet(config.machine_release_files()))
     )
     ident = hashlib.sha256(body.encode()).hexdigest()[:16]
     return body.replace("@@ID@@", ident, 1), ident
@@ -621,8 +634,8 @@ def _record_provisioning() -> None:
     if state() == "running":
         _err(f"✗ '{MACHINE}' is running with STALE boot provisioning — the sudo grant, the VM")
         _err("  firewall, its port range, [machine] firewall_allow, the proxy CA, [proxy]")
-        _err("  no_proxy or [machine] runtime changed (or the VM predates boot provisioning,")
-        _err("  or foldyard was upgraded).")
+        _err("  no_proxy, [machine] runtime or release_files changed (or the VM predates boot")
+        _err("  provisioning, or foldyard was upgraded).")
         _err("  It applies at boot, as root, from the recorded config, so restart:")
         _err("      fy machine stop && fy up")
         raise SystemExit(1)
@@ -923,6 +936,7 @@ def ensure(main: Path, wt_root: Path) -> None:
     Progress → stderr."""
     if config.in_box():
         return
+    config.refuse_mount_conflict(main, wt_root)  # another project's files in this one's VM
     if not config.ambient_adopted():
         # The host reads the ADOPTED config, and with nothing adopted that's an empty one — whose
         # `[machine].firewall` is off. Never provision (or restart) the VM from it.
@@ -1134,6 +1148,9 @@ def delete(assume_yes: bool = False) -> int:
     if not BACKEND.remove(MACHINE):
         print(f"✗ '{BACKEND.cli}' failed to remove '{MACHINE}'.")
         return 1
+    from . import upgrade  # never at import: upgrade imports this module
+
+    upgrade.forget(MACHINE)
     # The boot provisioning lives in the instance config, which the backend removes with the VM;
     # the host-side wall is the operator's install, not the VM's.
     _note_host_wall_install()
@@ -1154,6 +1171,7 @@ def recreate(main: Path, wt_root: Path, assume_yes: bool = False) -> int:
     if config.in_box():
         print("✗ run on your computer — the box can't recreate its own machine")
         return 1
+    config.refuse_mount_conflict(main, wt_root)  # another project's files in this one's VM
     _refuse_unusable()
     vols = _volumes(main, wt_root, BACKEND.resolve_vmtype())
     print(f"This stops + REMOVES {BACKEND.name} machine '{MACHINE}' and re-creates it with mounts:")
@@ -1171,7 +1189,14 @@ def recreate(main: Path, wt_root: Path, assume_yes: bool = False) -> int:
             return 0
     _check_box_dirs(main, wt_root)
     BACKEND.stop(MACHINE)
-    BACKEND.remove(MACHINE)
+    if not BACKEND.remove(MACHINE):
+        # The old VM survives, so whatever belongs to it stays (an upgrade's context too), and
+        # a create over it would only fail.
+        print(f"✗ '{BACKEND.cli}' failed to remove '{MACHINE}'; nothing was re-created.")
+        return 1
+    from . import upgrade  # never at import: upgrade imports this module
+
+    upgrade.forget(MACHINE)
     wt_root.mkdir(parents=True, exist_ok=True)
     if not BACKEND.create(MACHINE, _resources(), vols):
         print(f"✗ creating {BACKEND.name} machine '{MACHINE}' failed.")

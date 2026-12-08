@@ -70,6 +70,35 @@ def test_build_routes_services_and_profiles(monkeypatch):
     assert calls == [(["e2e-app"], ["e2e"])]
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [["up"], ["build"], ["box", "build"], ["box", "up"], ["box", "recreate"]],
+)
+def test_verbose_shows_image_builds_as_they_come(monkeypatch, argv):
+    from foldyard import box, buildlog, stack
+
+    monkeypatch.setattr(buildlog, "_builds_live", False)
+    monkeypatch.setattr(stack, "up", lambda: 0)
+    monkeypatch.setattr(stack, "build", lambda services, *, extra_profiles=None: 0)
+    monkeypatch.setattr(box, "main", lambda cmd, args=None: 0)
+    assert runner.invoke(cli.app, argv).exit_code == 0
+    assert buildlog._builds_live is False  # by default, into the log alone
+    assert runner.invoke(cli.app, [*argv, "--verbose"]).exit_code == 0
+    assert buildlog._builds_live is True
+
+
+def test_logs_shows_compose_stamps_unless_asked_not_to(monkeypatch):
+    from foldyard import stack
+
+    asked: list[tuple] = []
+    monkeypatch.setattr(
+        stack, "logs", lambda svc, *, timestamps: asked.append((svc, timestamps)) or 0
+    )
+    assert runner.invoke(cli.app, ["logs", "web"]).exit_code == 0
+    assert runner.invoke(cli.app, ["logs", "--no-timestamps"]).exit_code == 0
+    assert asked == [(["web"], True), ([], False)]
+
+
 def test_reclaim_routes_to_the_unconditional_sweep(monkeypatch):
     from foldyard import stack
 
@@ -164,11 +193,14 @@ def _callback_ctx():
     Built from typer's own `get_command`, not `click.Command`: typer vendors its own click, so
     a plain click Command is a different type to the one `typer.Context` expects. Its
     `invoked_subcommand` is None — "no verb" — which is what these tests want: they exercise
-    the worktree pin, not the version window."""
+    the worktree pin, not the version window. Its command line is a project verb's (`fy mode`):
+    help and the project-free verbs pin no worktree."""
     import typer
     from typer.main import get_command
 
-    return typer.Context(get_command(cli.app))
+    ctx = typer.Context(get_command(cli.app))
+    ctx.meta["fy.argv"] = ["mode"]
+    return ctx
 
 
 def test_callback_pins_worktree_from_cwd_inference(monkeypatch):
@@ -589,6 +621,7 @@ def test_an_editable_record_for_another_checkout_reports_its_metadata(
     [
         None,
         "[project\n",
+        "x = " + "[" * 5000 + "]" * 5000 + "\n",  # tomllib raises RecursionError on it
         b"\xff\xfe",
         '[project]\nname = "foldyard"\ndynamic = ["version"]\n',
         '[project]\nname = "foldyard"\nversion = 3\n',
@@ -599,6 +632,7 @@ def test_an_editable_record_for_another_checkout_reports_its_metadata(
     ids=[
         "missing",
         "malformed",
+        "too-deep",
         "not-utf8",
         "dynamic",
         "not-a-string",

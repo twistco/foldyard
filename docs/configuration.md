@@ -68,6 +68,24 @@ Some keys are no longer honoured at all — `[proxy] allow`, `[[inject]] minter`
 `[[inject]] token_env`, `[vscode] workspace_file`. `fy config widenings` names each one with its
 replacement, and `fy doctor` warns about them.
 
+### What your config uses, and what it doesn't
+
+An upgrade adds features, but nothing adds them to your `foldyard.toml`. `fy config features` lists
+what foldyard can do, by the release that added it and newest first, and marks what this config
+uses. The releases at or below your `recommended_foldyard_version` sit under a line, since whoever
+raised it read the changelog up to there. After that it lists the keys foldyard won't act on as
+written:
+
+- an unknown key, with the nearest real one (foldyard reads no schema, so a typo is otherwise
+  silent);
+- a removed key, with what replaced it;
+- a renamed key;
+- an old default written out, such as `passthrough = ["@all"]` from before 0.4.0.
+
+It exits 1 on an unknown or removed key, so CI can run it. `fy ls --features` puts every project on
+your computer side by side, with a `+` where a project doesn't use a feature newer than its
+recommended version.
+
 ### Experimental settings
 
 A setting tagged *(experimental)* below is off unless you turn it on, and makes one or both of two
@@ -98,7 +116,8 @@ min_foldyard_version = "0.2.0"
 
 - **`name`** — the project key; names the state dir `~/.foldyard/<name>/`. Default: the repo
   directory name, lowercased. Env: `FOLDYARD_PROJECT`. A plain name — letters, digits, `.`, `_` and
-  `-`, starting with a letter or digit; anything else is refused.
+  `-`, starting with a letter or digit; anything else is refused. Main's names every worktree too:
+  see [the adopted config](#the-adopted-config-what-the-host-actually-runs).
 - **`prefix`** — container/volume/network name prefix (a worktree appends `-<name>`). Default:
   `name`. Env: `FOLDYARD_PROJECT_PREFIX`.
 - **`app`** — the compose service `fy shell` targets. Default: `"app"`. Env: `FOLDYARD_APP`.
@@ -111,12 +130,13 @@ min_foldyard_version = "0.2.0"
   `fy box …` counterpart where one exists; `fy up` still starts the VM and the supervisor. A
   declared file missing from the checkout is an error naming the file.
 - **`compose_env`** — names of variables from your own environment the compose client may read, e.g.
-  `["NPM_TOKEN"]` for a build arg. Default: `[]`. The client runs on your computer, and otherwise
-  sees only foldyard's resolved vars (`PODMAN_PROJECT`, the `[ports]` values, …) plus what it needs
-  to run (`PATH`, `HOME`, locale, `COMPOSE_*`/`PODMAN_*` settings) — never `host.env`. Each name is
-  a widening, listed by `fy config widenings`: the compose files are editable from the box, and a
-  `${NAME}` in one hands the value to a container. `FY_REGISTRY_AUTH_FILE` is the one way to give
-  the client a registry login ([stack](./stack.md#private-images)).
+  `["NPM_TOKEN"]` for a build arg. Default: `[]`. The client runs in the VM, and otherwise sees only
+  foldyard's resolved vars (`PODMAN_PROJECT`, the `[ports]` values, …) plus what it needs to run
+  (locale, `COMPOSE_*`/`PODMAN_*` settings) — never `host.env`. Each name is a widening, listed by
+  `fy config widenings`: the compose files are editable from the box, and a `${NAME}` in one hands
+  the value to a container. `FY_REGISTRY_AUTH_FILE` gave the client a registry login when it ran on
+  your computer, and does nothing since 0.16.0: `fy doctor` says so
+  ([stack](./stack.md#private-images)).
 - **`ensure_dirs`** — bind-mount source dirs (checkout-relative) your compose file expects; created
   empty on `up`. Default: `[]`.
 - **`external_network`** — `true` lets foldyard own the `{prefix}_default` network: created on
@@ -124,12 +144,19 @@ min_foldyard_version = "0.2.0"
   `external: true` and an explicit `name`. Use it when the box's permanent attachment makes a
   compose-owned network noisy (`down` warnings, `box up` before the first `up` failing). Default:
   `false`.
+- **`private`** — `true` when the project itself doesn't use foldyard and this clone's foldyard
+  files are yours alone: untracked, hidden by the clone's `.git/info/exclude`. `fy init --private`
+  sets it, with the rest of the setup. Each new worktree then gets main's adopted config and the
+  foldyard skill from your computer, and each agent's system prompt gets a note saying the files are
+  private. See [private-config.md](./private-config.md). Default: `false`.
 - **`worktree_init`** — a script `fy worktree add` runs for each new worktree, to copy gitignored
-  local config (env files, editor settings) across. It runs in a throwaway container in the VM from
-  the box image, never on your computer, as `sh <script> --source <main-repo>` with the new worktree
-  as the working directory. The path is relative to the repo root and must stay inside the repo. If
-  the box image isn't built yet it is skipped with the command to run later
-  (`fy worktree init <name>`). Default: none. Env: `FOLDYARD_WORKTREE_INIT`.
+  local config (env files, editor settings) across. `foldyard.local.toml` needn't be among them:
+  foldyard writes main's adopted copy into every worktree that has none, before the script runs. It
+  runs in a throwaway container in the VM from the box image, never on your computer, as
+  `sh <script> --source <main-repo>` with the new worktree as the working directory. The path is
+  relative to the repo root and must stay inside the repo. If the box image isn't built yet it is
+  skipped with the command to run later (`fy worktree init <name>`). Default: none. Env:
+  `FOLDYARD_WORKTREE_INIT`.
 - **`dev_vm_dir`** — *transitional*: where generated assets and the `.dev-mode.json` mirror land,
   relative to the repo root. Default: `"."`. Env: `FOLDYARD_DEV_VM_DIR`.
 - **`min_foldyard_version`** — a **floor**, not a pin: `fy` refuses to run in this checkout below
@@ -205,8 +232,10 @@ them, one per direction ([ADR-0033](./adrs/0033-a-to-box-and-a-from-box-beside-t
   stay invisible to the box. On vz, a write reaches the box after about a second, and a file your
   computer replaces reads as missing for that second (measured 2026-10-22; the Freshness note under
   [ADR-0033's read-only enforcement](./adrs/0033-a-to-box-and-a-from-box-beside-the-checkout.md#read-only-enforcement-by-backend)).
-  Every box of the project can read it, so it never holds a secret. Its first use is the monitor's
-  file sink (`fy monitor hook add NAME --to-box`).
+  Every box of the project can read it, so it never holds a secret. It holds your registered
+  worktrees' names, which `fy worktree remove` in a box [goes by](./git.md#worktrees-a-box-makes),
+  and their ports, and the monitor's file sink, if you add one
+  (`fy monitor hook add NAME --to-box`).
 - **`from-box`** (`~/.foldyard/<project>/from-box/`) — the box writes it: one slot per checkout
   (`main/`, `worktrees/<name>/`), where the agents' transcripts are bound out (see
   [`transcript_sync_seconds`](#claude--codex--copilot--vscode)). Your computer reads it as untrusted
@@ -315,6 +344,10 @@ disk_gib = 60
     `watchOptions.poll`). Edits made in the box work normally.
   - `fy verify` in the box adds a row checking the kernel it runs on; its VM mount audit reads `N/A`
     there, so run `fy verify` on your computer for that.
+  - With the compose client in the VM (the only way since 0.16.0), the VM user that runs it reads
+    nothing a gVisor box can't: checked by hand on the x86 rig, not yet by a test (#236).
+  - On Linux, a box can't create files on the checkout when your user's primary group id differs
+    from the VM user's (#234).
 
 - **`monitor`** *(experimental)* — `"observe"` runs a guest monitor: a root eBPF collector
   ([Tetragon](https://tetragon.io/)) in the VM that records what processes start, which connections
@@ -329,6 +362,15 @@ disk_gib = 60
     `fy up` downloads a pinned, checksummed Tetragon release on your computer and copies it into the
     VM; the VM checks the checksum again as root before installing it. Nothing comes from the
     checkout.
+
+  - `"observe-files"` *(experimental)* records the same, plus containers' writes under `/etc/`,
+    `/usr/local/`, `/opt/` and `/root/`: which path was written and by what process, never the
+    content. It also records renames, deletions, `chmod`, truncation and hard links there, as
+    attempts: one refused for lack of permission reads like one that worked. Writes through `mmap`,
+    or through a second name a file already has, aren't recorded, and unpacking an image is
+    (labelled `podman`). A name in a volume or another mount is the path its process used, followed
+    by what its own filesystem calls it. A `chroot` by a container is recorded too: after one, every
+    path that process uses is another file's than it says.
 
   - The box's user can't stop it, change its policy or read its log.
 
@@ -351,6 +393,14 @@ disk_gib = 60
       `~/.foldyard/<project>/monitor-store.toml` on your computer, never in `foldyard.toml`, so the
       box can't shorten what is kept about it: `max_mb = 16384` (64 MB–64 GB; read every few
       seconds). `fy monitor` and `fy doctor` show how much it holds and how far back.
+    - What happened around a process stepping out of a container (a crossing, below) outlives that
+      budget: the minute either side of it is copied to `~/.foldyard/<project>/logs/evidence/`, up
+      to 256 MB in all (`evidence_mb` in the same file: 64 MB–4 GB, or `0` to keep none). In each VM
+      boot the first crossings are the ones kept. When it is full a new one waits in the store and
+      you are told; the oldest goes only when the store is about to lose the new one's records.
+      `fy monitor evidence` lists it, prints one and removes one. While it can't be copied (the
+      monitor's catalogue can't be opened, say), the store may pass its budget by a tenth, or reach
+      twice the budget where that leaves 50 GB free.
     - Each line is signed in the VM with a key the box's user can't read, so a line that was altered
       on the way is dropped and counted. One that went missing shows as a gap. `fy doctor`'s
       `monitor events` row shows both counts.
@@ -435,7 +485,9 @@ disk_gib = 60
       boot has had a crossing, and `fy monitor` always shows everything. The first crossing of each
       VM boot is also told on your computer, once: a line in `fy host logs` and, with
       `[host] notifications` on, a desktop notification naming the container it came from (its id,
-      and the name the engine reports).
+      and the name the engine reports). One that can't be judged for a minute (the monitor's
+      catalogue keeps failing) is told as a crossing that may have happened, and again if it turns
+      out to be one.
 
     - `fy monitor hook add` writes this file for you, checking each hook the way the supervisor
       will. Your own edits and comments are kept. For example, to give the box a file of its
@@ -461,6 +513,13 @@ disk_gib = 60
       - The directory must exist. The file is created if it doesn't. Each file belongs to one hook;
         pointing a hook at a new file starts its numbering again there. Give it a file no earlier
         hook wrote: lines starting again at 1 after old ones fail `fy monitor check`.
+      - It grows without limit unless you give it one: about 1 KB an event, uncompressed (a busy
+        experiment wrote 25 GB in two and a half weeks). `fy monitor hook add … --gzip`, or a `file`
+        ending in `.gz`, compresses each line, some 15–20 times smaller; any gzip reader reads it.
+        `--max-mb 512` (`max_mb = 512`) moves a full file aside and begins a new one:
+        `events.1-72.jsonl`, named by its lines' numbers. The numbering runs on, and each file
+        checks on its own at its own path. Moving one elsewhere or deleting it is yours to do, and
+        one moved elsewhere no longer checks.
       - Each line is signed with a key only your computer holds
         (`~/.foldyard/<project>/monitor-sink.key`), numbered, and linked to the line before it. The
         box can still edit the file, but `fy monitor check <path>` finds any line edited, removed,
@@ -507,25 +566,25 @@ disk_gib = 60
     from inside another container: the note says where a request came from, not who steered it.
   - Details: [ADR-0034](./adrs/0034-the-proxy-knows-which-container-asked.md).
 
-- **`compose`** *(experimental)* — where the stack's compose client runs. `"host"` (the default)
-  runs it on your computer, which refuses compose files that name paths outside the checkout
-  ([stack](./stack.md#which-paths-compose-may-read)). `"vm"` runs foldyard's own podman-compose in
-  the VM instead, over the VM's ssh route, so a path in a compose file reads the VM, where the
-  checkout and its worktrees are the only files of yours. Any other value is an error. Env:
-  `MACHINE_COMPOSE`.
+- **`compose`** — where the stack's compose client runs, which is always the VM since 0.16.0.
+  foldyard runs its own podman-compose there over the VM's ssh route, so a path in a compose file
+  reads the VM, where the checkout and its worktrees are the only files of yours
+  ([stack](./stack.md#who-runs-compose)). `"vm"` is accepted and changes nothing. Any other value,
+  `"host"` included (the default before 0.16.0), is ignored, and `fy doctor` and the stack verbs say
+  so. So is `MACHINE_COMPOSE`.
 
-  - *Experimental*: it hasn't run under gVisor, and it hasn't been used day to day.
-  - Every compose call and the build of a project's own box image run in the VM. `fy shell` enters
-    the container through the engine instead.
+  - Every compose call, the stack's image builds and the build of a project's own box image run in
+    the VM. `fy shell` enters the container through the engine instead.
   - The VM must mount the checkout. `fy machine ensure` does, for a VM created from it; otherwise
     the verb refuses and names `fy machine recreate`.
-  - Registry logins on your computer don't reach the VM, so a private base image won't pull
+  - Registry logins on your computer don't reach the VM, so a private image won't pull by itself
     ([what to do instead](./stack.md#private-images)).
   - `${HOME}`, `~` and `$USER` in a compose file are the VM's, not your computer's.
   - Your own recipes that run `"$ENGINE" compose` are still a client on your computer.
   - The VM runs foldyard's own podman-compose, never one a `PODMAN_COMPOSE_PROVIDER` of yours names.
-  - Inside the box nothing changes: the client there already runs in the VM.
-  - The plan:
+  - Inside the box nothing changes: the client there already ran in the VM.
+  - Not yet run under `[machine] runtime = "gvisor"`.
+  - The design:
     [compose-in-vm-scope.md](https://github.com/twistco/foldyard/blob/main/docs/compose-in-vm-scope.md).
 
 - **`name`** — the VM's name. Default: the project name. Env: `PODMAN_MACHINE`. Same rule as
@@ -534,9 +593,39 @@ disk_gib = 60
 - **`cpus`** / **`memory_mib`** / **`disk_gib`** — sizing at first creation. Defaults: `4` / `8192`
   / `60`. Env: `MACHINE_CPUS` / `MACHINE_MEMORY` / `MACHINE_DISK`.
 
+- **`release_files`** — how often, in seconds, the VM lets go of the shared files nothing is using.
+  Your computer keeps a file open for every file the VM remembers, and without this it remembers
+  each one it ever touched: a few worktrees with their own `node_modules` can use up every open file
+  macOS allows ("Too many open files in system"). Files in use are kept. The cost is that the next
+  read of a dropped file starts cold (`git status` on 10,000 files: 1.7 s instead of 0.14 s, about
+  once a minute at most), so a longer period is gentler and a shorter one holds fewer files. `0`
+  turns it off; otherwise `5` to `65535`. Default: `60`. A guest kernel without the setting ignores
+  it. A change takes `fy machine stop && fy up`. Env: `MACHINE_RELEASE_FILES`.
+
 - **`worktrees_root`** — the parent dir of sibling worktree checkouts, mounted into the VM beside
   the repo. Relative values resolve against the main checkout's path. Default: `<repo>-worktrees`
-  beside the repo. Env: `FOLDYARD_WORKTREES_ROOT`.
+  beside the repo. Env: `FOLDYARD_WORKTREES_ROOT`. Give it a directory of its own: your computer
+  reads anything in it as one of the project's worktrees (one `fy worktree add` didn't register
+  reads as nothing of its own), so a repository you clone there is never a project of its own, and
+  fy refuses to act in the root itself. A root that holds the main checkout too (`".."` or above),
+  where your other repositories live, claims nothing: there only the worktrees `fy worktree add`
+  registered are the project's. A root reached through a link claims nothing: declare its real path.
+  Nor can it lie at or inside another project's checkout, registered worktree or worktrees root, or
+  hold one, wherever its path really leads: adopting such a config is refused, and one adopted
+  before claims nothing and isn't mounted — `fy up`, `fy box up` and `fy machine recreate` refuse,
+  and `fy doctor` fails saying what to change (a VM made before keeps its mount until
+  `fy machine recreate`). A root inside a root that holds it is the outer one's problem, not its
+  own. Your computer goes by the value adopted for main, never this env var, when it decides which
+  project a directory belongs to.
+
+  A project can't lie inside another one's checkout (main or a worktree) or worktrees root: the
+  outer project's box could write the inner one's files, and the inner one's box what the outer one
+  reads, so neither wall would hold. fy refuses to act in a `foldyard.toml` or a repository of its
+  own in a subdirectory, and `fy init` and `fy config adopt` refuse there, and around an adopted
+  project too. Move it out to make it a project of its own, or make it part of the outer project.
+  One adopted inside another's checkout before this rule is skipped (`fy doctor` names it) and
+  refused where it is; one inside another's worktrees root stays a project, and that root loses. A
+  project in a subdirectory of a repository that is no fy project (`mono/svc`) is fine.
 
 - **`worktree_base`** — the git ref a new worktree branch forks from. Default: auto-detected
   (`origin/HEAD`, then `main`/`master`), so new worktrees fork off the trunk rather than whatever
@@ -583,6 +672,13 @@ PG_PORT = 5544
 In-container ports never move. Each worktree adds its own offset (1–89) to every base, so a second
 stack beside main never collides. No `[ports]` table means worktrees publish no offset ports.
 
+**A key must be a port's name:** upper case, with `PORT` as a word in it (`APP_PORT`,
+`SUPABASE_DB_PORT`, `PORT`, `PORT_2`), and not one foldyard or the engine reads itself (`FY_*`,
+`FOLDYARD_*`, `DOCKER_*`, `PODMAN_*`, `MACHINE_*`, `CONTAINER_*`, `GCP_MINTER_PORT`). The keys are
+exported to your recipes by `fy shellenv` and passed into the box, so any other name (`PYTHONPATH`,
+`BASH_ENV`, `IN_DEVBOX`, …) would change what runs on your computer. One is ignored, never exported
+or passed in, and `fy doctor` names it.
+
 The offset resolves as: `WT_OFFSET` env → a pin in the main checkout's `foldyard.local.toml` → the
 offset your computer recorded for the worktree. It records one per worktree it knows: a hash of the
 name while no other worktree has that offset, else a free one. Two worktrees never share one, and a
@@ -610,8 +706,8 @@ PG_PORT = 5544                                        # every other key keeps th
 
 - **`fy worktree add`** gives the new worktree the lowest free port of the pool, recorded on your
   computer, and keeps it until `fy worktree remove`. When every port is taken it refuses before
-  making anything, and names which worktree holds each. Only `fy worktree add` worktrees count: a
-  [quick worktree](./git.md#quick-worktrees-in-a-box) has no stack and takes none.
+  making anything, and names which worktree holds each. Only `fy worktree add` worktrees count: one
+  [a box made](./git.md#worktrees-a-box-makes) has no stack and takes none.
 - **The pool is the project's: the main checkout's `[ports]` defines it**, wherever `fy` runs. A
   worktree on a branch cut before the pool still gets its pooled port, run from inside it or with
   `WORKTREE=<name>` from main. Every other key keeps the checkout's own base; should one of them
@@ -621,8 +717,12 @@ PG_PORT = 5544                                        # every other key keeps th
 - **A worktree registered before the pool** keeps publishing on its offset port. `fy doctor`'s
   `ports pool` row names it. `fy worktree add <name>` again gives it a pool port; recreate its box
   and run `fy up` for it to publish there.
-- **A box** is given its worktrees' pool ports when it's made. Asked about a worktree added since,
-  it refuses rather than guess: `fy box recreate`, or run it from that worktree's own box.
+- **A box** is given its worktrees' pool ports when it's made, and reads those of one added since
+  from the list your computer publishes in the [to-box](#what-the-vm-mounts). Where it can't, it
+  refuses rather than guess: `fy box recreate`, or run it from that worktree's own box. One made
+  with plain `git worktree add` is refused until `fy worktree add <name>` on your computer registers
+  it. A worktree [a box made](./git.md#worktrees-a-box-makes) isn't refused: it has no stack, so
+  `fy shellenv` there gives it the offset ports.
 - **The pool may sit in the key's own offset range** (`3001-3005` above), but not in another key's
   ports (its base to base + 89) or another pool. `fy worktree add` refuses, and `fy doctor` fails,
   until it doesn't.
@@ -1002,6 +1102,24 @@ warmup = [{ dir = "web", run = "pnpm install --frozen-lockfile" }]
   `dockerfile` is repo-root-relative; `context` defaults to the repo root; `tag` to
   `<prefix>-devbox:latest`; `target` picks a multi-stage stage. The image needs an engine client and
   git; foldyard adds its own pieces (socket, CLI, proxy CA) at box-up.
+
+  The box doesn't use the image's `USER` or `WORKDIR`, and `fy box up` says so when it creates a box
+  from an image that sets them:
+
+  - **It runs as root.** The engine is rootless, so root in the box is the VM's user, not root on
+    your computer, and it's the user that can write your checkout. An image's own user, such as
+    `dev` with uid 1000, would map to another uid in the VM and couldn't. `fy shell`, `fy claude`
+    and the agents run as root too.
+  - **It starts in the checkout, at the path it has on your computer.** The checkout is at that path
+    on your computer, in the VM and in the box, and several things rely on it: a worktree's `.git`
+    file names its main by absolute path, a container started from the box (`fy up`, a compose bind
+    mount) is given paths the VM must find, and `fy transcripts` files Claude's sessions under the
+    folder named after that path, so `claude --resume` on your computer finds them.
+
+  So the box can see your checkout's path, and with it your user name and where you keep your code.
+  The path gives it no way in: the VM mounts only the checkout, its worktrees and foldyard's own
+  to-box and from-box. If the path matters to you, keep the checkout somewhere that says nothing
+  about you.
 
 - **`packages`** — system packages for the box, baked into a cached image layer on top of `image`
   (tagged `<tag>-packages`). It is built once and reused, so a recreated box doesn't reinstall them
@@ -1509,10 +1627,17 @@ Day to day:
   branches counts as a change and gets asked about. `fy worktree add` settles a new worktree's first
   adoption: identical to main's adopted copy is adopted without asking, anything else is shown as a
   diff against main and adopted only at the prompt ([git](./git.md#worktrees)). Until a worktree you
-  made with `fy worktree add` is adopted, your computer runs nothing for it, but still knows whose
-  it is: its project and machine (`[project] name`/`prefix`,
-  `[machine] name`/`backend`/`worktrees_root`) come from main's adopted copy, not from the
-  worktree's directory name.
+  made with `fy worktree add` is adopted, your computer runs nothing for it.
+
+- **A worktree is always in main's project**, adopted or not: it shares main's state dir, port band
+  and VM. Its project and machine (`[project] name`/`prefix`,
+  `[machine] name`/`backend`/`worktrees_root`) come from main's adopted copy; where main declares no
+  `[project].name`, from main's directory name, as main's own does. A box is given them when it's
+  made, so it names a worktree's stack (and main's) as your computer does, never from a working tree
+  holding an edit nobody adopted; a box made before that reads main's tree, and `fy box up` asks
+  once for `fy box recreate` to give it them. What a worktree's own `foldyard.toml` says for those
+  keys isn't read, and the review at its adoption and `fy doctor`'s `adopted config` row say so (a
+  branch that renames the project takes effect once main adopts the rename).
 
 **Scope:** adoption governs what your computer does — daemons, injection, `passthrough`, and the
 switches `fy mode`/the TUI show. Compose files, `[box]` tools and bootstrap, and ports still read
@@ -1581,7 +1706,7 @@ Per-key overrides are listed with their keys above. The globals:
 | `WORKTREE` | The active worktree; empty = the main checkout. Set in the box; inferred from the working directory on your computer. |
 | `WT_OFFSET` | Worktree port offset, bypassing pins and the hash. |
 | `PODMAN_MACHINE` | The VM name. |
-| `MACHINE_BACKEND` / `MACHINE_VMTYPE` / `MACHINE_FIREWALL` / `MACHINE_HOST_FIREWALL` / `MACHINE_RUNTIME` / `MACHINE_MONITOR` / `MACHINE_CPUS` / `MACHINE_MEMORY` / `MACHINE_DISK` | `[machine]` overrides. |
+| `MACHINE_BACKEND` / `MACHINE_VMTYPE` / `MACHINE_FIREWALL` / `MACHINE_HOST_FIREWALL` / `MACHINE_RUNTIME` / `MACHINE_MONITOR` / `MACHINE_RELEASE_FILES` / `MACHINE_CPUS` / `MACHINE_MEMORY` / `MACHINE_DISK` | `[machine]` overrides. |
 | `FY_PROXY_PORT` | The proxy's base port, bypassing the port-range registry. |
 | `GCP_MINTER_PORT` | The gcp token service's base port, likewise. |
 | `FY_HOST_ALIAS` | The address containers use to reach daemons on your computer — for a customised Lima network with a different host gateway. |
