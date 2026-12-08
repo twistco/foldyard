@@ -1581,6 +1581,8 @@ Per project, `~/.foldyard/<project>/` (env `FOLDYARD_STATE_DIR` relocates it):
 - **`build-tokens.json`** — hashed secrets for live image builds, which unlock build-only grants at
   the proxy.
 - **`host-supervisor.log`** — the supervisor's combined log, including every daemon it runs.
+- **`tui.log`** — every warning and error `fy tui` showed, with the traceback of any failure it
+  caught, so a toast that's gone isn't lost (`tui.log.1` holds the previous megabyte).
 - **`host-supervisor.heartbeat`** — refreshed each supervisor tick; launch verbs read its age to
   tell a healthy supervisor from a stuck one.
 - **`capabilities.json`** — the latest credential-check results `fy mode`/`fy state` show.

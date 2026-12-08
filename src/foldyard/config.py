@@ -3529,6 +3529,13 @@ def supervisor_log_file() -> Path:
     return Path(env).expanduser().resolve() if env else state_dir() / "host-supervisor.log"
 
 
+def tui_log_file() -> Path:
+    """What `fy tui` reported and would otherwise lose with its toast: each warning and error, and
+    the traceback of each exception the TUI caught (``tui._record``). PROJECT-shared beside
+    :func:`supervisor_log_file`, since one TUI shows every worktree. ``<state_dir>/tui.log``."""
+    return state_dir() / "tui.log"
+
+
 def heartbeat_file() -> Path:
     """The supervisor's PROJECT-shared liveness stamp: it writes the current time here once per
     reconcile tick, and the launch paths (`fy up`, `fy host`) read its age to tell a healthy holder
