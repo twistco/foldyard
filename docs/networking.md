@@ -312,6 +312,11 @@ software and ignored by anything else:
   filtering one.
 - **QUIC/HTTP-3 (UDP/443)** bypasses a CONNECT proxy entirely. With the VM firewall, it is refused.
   Without it, it is not captured at all.
+- **On a cloud machine, the metadata service is in reach without it.** The VM's network opens every
+  connection a container makes from your computer's side, so a direct request to `169.254.169.254`
+  gets the answer your computer would: on AWS, GCP or Azure, the machine's own credentials. The
+  proxy refuses that address, but only for software that uses the proxy. With the VM firewall it is
+  refused outright. Running foldyard on a cloud machine, turn the firewall on.
 
 **A client that can't use a proxy gets a narrow opening, not the firewall off.** Some protocols
 aren't HTTP: cloud-sql-proxy authenticates over HTTPS through the proxy, then dials the database

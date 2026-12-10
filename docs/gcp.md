@@ -171,10 +171,12 @@ services:
 
 - **The label must name an SA the level allows**: the `app` SA or another `sa_labels` role. Never
   give a service `gcp.userEscalatable`: that is what lets the box receive your own token.
-- **`metadata.google.internal` doesn't resolve in the VM**, and `169.254.169.254` leads nowhere.
-  Clients find the emulator only through those variables. `gcloud` reads another one,
-  `GCE_METADATA_ROOT`, so set it too in a service that runs `gcloud`. Code that hardcodes the usual
-  address won't find it.
+- **`metadata.google.internal` doesn't resolve in the VM**, and `169.254.169.254` isn't the
+  emulator: with `[machine] firewall` it is refused, and without it a container reaches whatever
+  your computer reaches there, which on a cloud machine is that machine's own metadata service
+  ([networking](./networking.md#the-vm-firewall)). Clients find the emulator only through those
+  variables. `gcloud` reads another one, `GCE_METADATA_ROOT`, so set it too in a service that runs
+  `gcloud`. Code that hardcodes the usual address won't find it.
 - **Remove whatever would win over ADC**: a `GOOGLE_APPLICATION_CREDENTIALS` file, or emulator hosts
   for Cloud Storage or BigQuery on the levels meant to reach real services. Blank them with `''` in
   the overlay ([compose-overlays.md](./compose-overlays.md)).
