@@ -3958,3 +3958,25 @@ def test_main_takes_the_code_baseline_before_the_terminal_probe(monkeypatch):
     monkeypatch.setattr(devmode, "in_box", lambda: False)
     tui.main()
     assert order[:2] == ["fp", "theme"] and built["baseline"] == "A"
+
+
+def test_main_starts_without_a_baseline_when_the_walk_fails(monkeypatch):
+    # A checkout removing a directory under the walk (on 3.11 the glob raises) mustn't stop
+    # `fy tui` from starting: the watch takes its baseline at its own first look instead.
+    def gone(p=None):
+        raise FileNotFoundError("plugins")
+
+    monkeypatch.setattr(tui.codeident, "fingerprint", gone)
+    monkeypatch.setattr(tui, "_detect_terminal_theme", lambda: None)
+    built: dict = {}
+
+    class App:
+        def __init__(self, start_theme=None, code_baseline=None):
+            built["baseline"] = code_baseline
+
+        def run(self):
+            pass
+
+    monkeypatch.setattr(tui, "DevModeTui", App)
+    monkeypatch.setattr(devmode, "in_box", lambda: False)
+    assert tui.main() == 0 and built["baseline"] is None

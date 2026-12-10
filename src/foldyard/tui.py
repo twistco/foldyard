@@ -2815,8 +2815,12 @@ def main() -> int:
     if devmode.in_box():
         raise SystemExit("✗ the TUI runs ON YOUR COMPUTER (mode changes only happen there).")
     # The code this process imported, fingerprinted before the theme probe below can wait: code
-    # that moves during it then reads as moved (DevModeTui._check_code).
-    baseline = codeident.fingerprint()
+    # that moves during it then reads as moved (DevModeTui._check_code). A walk that fails (a
+    # checkout removing a directory under it) leaves the watch to take its own at its first look.
+    try:
+        baseline: str | None = codeident.fingerprint()
+    except OSError:
+        baseline = None
     # Detect the terminal's light/dark theme BEFORE Textual grabs the terminal, then let the app
     # adopt it on mount (so the TUI follows the system theme like cmux does).
     DevModeTui(start_theme=_detect_terminal_theme(), code_baseline=baseline).run()
