@@ -11,3 +11,6 @@ bump: patch
   switch under an editable install, a long-running TUI held the old modules and loaded new ones
   beside them, which failed in ways that didn't say "restart me" (`cannot import name 'printable'`).
   It now says so in a toast, the Mode tab's banner and the header.
+- **The host supervisor says once, in its log, when foldyard's code changed on disk under it, and
+  `fy tui` shows it in the Mode tab.** It keeps running the code it started with until
+  `fy host restart` or the next `fy up` replaces it, and before this nothing said so in between.

@@ -926,37 +926,6 @@ def test_a_current_holder_keeps_its_grants_and_still_offers(monkeypatch, tmp_pat
     assert events == ["offer"]
 
 
-def test_code_fingerprint_tracks_source_changes(monkeypatch, tmp_path):
-    # The fingerprint must change when any packaged file's CONTENTS change — that's the whole
-    # staleness signal — and be stable across calls (module-cached). Point the hashed root
-    # (`Path(__file__).parent`) at a throwaway tree so a real change can be exercised.
-    pkg = tmp_path / "pkg"
-    pkg.mkdir()
-    mod = pkg / "mod.py"
-    mod.write_text("x = 1\n")
-    monkeypatch.setattr(supervisor, "__file__", str(pkg / "__init__.py"))
-    monkeypatch.setattr(supervisor, "_fingerprint", None)
-    first = supervisor._code_fingerprint()
-    assert supervisor._code_fingerprint() == first  # module-cached
-    monkeypatch.setattr(supervisor, "_fingerprint", None)
-    assert supervisor._code_fingerprint() == first  # same tree → same value, cache or not
-
-    (pkg / "mod.py").write_text("x = 22\n")  # size change
-    monkeypatch.setattr(supervisor, "_fingerprint", None)
-    changed = supervisor._code_fingerprint()
-    assert changed != first  # a source edit must flip the staleness signal
-    monkeypatch.setattr(supervisor, "_fingerprint", None)
-    assert supervisor._code_fingerprint() == changed  # stable again on the modified tree
-
-    # A same-SIZE edit with the mtime restored — the case content-hashing catches but a
-    # (size, mtime) metadata fingerprint would miss entirely.
-    st = mod.stat()
-    mod.write_text("x = 33\n")  # same byte count as "x = 22\n"
-    os.utime(mod, ns=(st.st_atime_ns, st.st_mtime_ns))  # restore the old mtime
-    monkeypatch.setattr(supervisor, "_fingerprint", None)
-    assert supervisor._code_fingerprint() != changed  # content change flips it despite same meta
-
-
 def test_stamp_log_lines_prefixes_complete_lines_and_holds_a_partial():
     out, rest = supervisor._stamp_log_lines(b"alpha\nbeta\npartial")
     lines = out.decode().splitlines()
@@ -2879,3 +2848,51 @@ def test_the_tick_reports_overlaps_per_worktree(monkeypatch, tmp_path):
     )
     _tick_with(monkeypatch, tmp_path, {}, {}, {})
     assert seen == [("", {"gcp": "sa"})]
+
+
+# ── code that moved under a running supervisor ─────────────────────────────────────────
+
+
+class _Watch:
+    """A codeident.Watch whose answer the test sets."""
+
+    def __init__(self):
+        self.answer = False
+
+    def moved(self) -> bool:
+        return self.answer
+
+
+def test_a_supervisor_whose_code_moved_says_so_once_and_publishes_it(monkeypatch, tmp_path):
+    _gate_world(monkeypatch, tmp_path)
+    monkeypatch.setattr(supervisor, "_blocked", {})
+    monkeypatch.setattr(supervisor, "_notify", lambda t, b: None)
+    logged: list[str] = []
+    monkeypatch.setattr(supervisor, "log", logged.append)
+    watch = _Watch()
+    monkeypatch.setattr(supervisor, "_code_watch", watch)
+    monkeypatch.setattr(supervisor, "_code_moved_said", False)
+
+    def tick() -> dict:
+        _tick_with(monkeypatch, tmp_path, {}, {}, {})
+        return json.loads(supervisor.config.supervisor_ready_file().read_text())
+
+    assert tick()["code_moved"] is False
+    watch.answer = True
+    for _ in range(5):
+        assert tick()["code_moved"] is True
+    said = [m for m in logged if "changed on disk" in m]
+    assert len(said) == 1 and "`fy host restart`" in said[0]
+    watch.answer = False  # switched back: the record follows, the log stays at its one line
+    assert tick()["code_moved"] is False
+    watch.answer = True
+    assert tick()["code_moved"] is True
+    assert len([m for m in logged if "changed on disk" in m]) == 1
+
+
+def test_the_supervisor_fingerprint_is_codeidents_taken_once(monkeypatch):
+    monkeypatch.setattr(supervisor, "_fingerprint", None)
+    calls: list[int] = []
+    monkeypatch.setattr(supervisor.codeident, "fingerprint", lambda p=None: calls.append(1) or "f")
+    assert supervisor._code_fingerprint() == supervisor._code_fingerprint() == "f"
+    assert calls == [1]

@@ -75,7 +75,7 @@ from textual.widgets import (
 )
 from textual.widgets.tree import TreeNode
 
-from . import allowlist, config, configpin, devmode, term
+from . import allowlist, codeident, config, configpin, devmode, term
 from .plugins import DoctorFix, PanelData, PanelGroup, PanelTree, TuiPanel, registry
 
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -187,26 +187,6 @@ def _record(path: Path, severity: str, message: str, exc: BaseException | None =
             f.write(f"{stamp} {severity} {term.printable_lines(text)}\n")
     except OSError:
         pass
-
-
-def _code_fingerprint(root: Path | None = None) -> str:
-    """Where every module of foldyard's code on disk stands: each ``.py`` under ``root`` (the
-    package, by default), by path, mtime and size. A running TUI compares it with the one it took
-    at startup (:meth:`DevModeTui._check_code`): `just pin`, a checkout switch under an editable
-    install or an upgrade moves the code under it, and from then on a module it imports for the
-    first time is the new code while the ones it already holds are the old, so a name one expects
-    of the other fails at that import. Stats only, nothing read: about a hundred files, every
-    few seconds. Under an editable install from a checkout the box can write, the box already
-    chooses the code this process runs, so stat'ing that tree widens nothing."""
-    root = root or Path(__file__).parent
-    digest = hashlib.sha256()
-    for module in sorted(root.rglob("*.py")):
-        try:
-            st = module.stat()
-        except OSError:  # gone between the listing and the stat: the next look sees it gone
-            continue
-        digest.update(f"{module.relative_to(root)}\0{st.st_mtime_ns}\0{st.st_size}\n".encode())
-    return digest.hexdigest()
 
 
 def _detect_terminal_theme(timeout: float = 0.2) -> str | None:
@@ -721,7 +701,7 @@ class DevModeTui(App):
         # so the reactive's watcher runs against a live app.
         self._start_theme = start_theme
         # The code on disk as this TUI found it (_check_code), and whether it has moved since.
-        self._code_at_start = _code_fingerprint()
+        self._code_watch = codeident.Watch()
         self._code_moved = False
         # Where _toast keeps what it said (_record): taken once, so no binding a worker or the
         # selected worktree holds can move it.
@@ -868,10 +848,10 @@ class DevModeTui(App):
 
     def _check_code(self) -> None:
         """Say, once, that foldyard's code on disk is no longer what this TUI started with
-        (:func:`_code_fingerprint`). It keeps running, but a module it hasn't imported yet is the
+        (:class:`codeident.Watch`). It keeps running, but a module it hasn't imported yet is the
         new code beside the old it holds, and that can fail in ways that read as anything but
         "restart me". The toast says it now; the Mode banner and the header keep saying it."""
-        if self._code_moved or _code_fingerprint() == self._code_at_start:
+        if self._code_moved or not self._code_watch.moved():
             return
         self._code_moved = True
         self._toast(f"⚠ {self._CODE_MOVED}", severity="warning", timeout=30)
@@ -1901,6 +1881,11 @@ class DevModeTui(App):
             )
             for name, d in sorted(daemons.items())
         ]
+        if devmode.supervisor_code_moved():
+            lines.append(
+                "⚠ the host supervisor runs foldyard code from before it changed on disk: "
+                "`fy host restart` runs the new code"
+            )
         # Plain text, never markup: a daemon's label carries an [[inject]] label (the box's text
         # once adopted), and a BLOCKED reason is the supervisor's free text.
         pane.first(Static).update(_content("\n".join(lines)))

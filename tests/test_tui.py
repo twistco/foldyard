@@ -3877,39 +3877,25 @@ def test_the_tui_log_shows_the_boxs_text_inert_and_stays_bounded(monkeypatch, tm
     assert path.with_name(path.name + ".1").exists()
 
 
-def test_code_fingerprint_moves_when_the_code_on_disk_does(tmp_path):
-    import os
-
-    (tmp_path / "plugins").mkdir()
-    a, b = tmp_path / "a.py", tmp_path / "plugins" / "b.py"
-    a.write_text("x = 1\n")
-    b.write_text("y = 2\n")
-    first = tui._code_fingerprint(tmp_path)
-    assert tui._code_fingerprint(tmp_path) == first  # nothing changed, nothing moved
-    (tmp_path / "notes.txt").write_text("not code")
-    assert tui._code_fingerprint(tmp_path) == first  # only modules count
-    st = b.stat()
-    b.write_text("y = 3\n")  # same size: a checkout that moves still moves the mtime
-    os.utime(b, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
-    second = tui._code_fingerprint(tmp_path)
-    assert second != first
-    (tmp_path / "c.py").write_text("")  # a module the new checkout added
-    assert tui._code_fingerprint(tmp_path) != second
-
-
 async def test_a_tui_whose_code_changed_on_disk_says_to_restart_once(monkeypatch):
     # `just pin` or an upgrade moves the code under a running TUI: what it already imported is
     # the old code, what it imports next is the new, and a mismatched name fails at that import.
     # The TUI says so, once, before that becomes a puzzle.
-    disk = {"fp": "old"}
-    monkeypatch.setattr(tui, "_code_fingerprint", lambda root=None: disk["fp"])
+    class Watch:
+        answer = False
+
+        def moved(self) -> bool:
+            return self.answer
+
+    watch = Watch()
+    monkeypatch.setattr(tui.codeident, "Watch", lambda *a, **k: watch)
     async with tui.DevModeTui().run_test() as pilot:
         await pilot.pause()
         app = cast(tui.DevModeTui, pilot.app)
         app._check_code()
         await pilot.pause()
-        assert not any("restart" in n.message for n in app._notifications)
-        disk["fp"] = "new"
+        assert not any("changed on disk" in n.message for n in app._notifications)
+        watch.answer = True
         app._check_code()
         app._check_code()
         app.refresh_mode()
@@ -3920,3 +3906,18 @@ async def test_a_tui_whose_code_changed_on_disk_says_to_restart_once(monkeypatch
     assert len(toasts) == 1 and "changed on disk" in toasts[0]
     assert "fy tui" in banner and "changed on disk" in banner
     assert "restart" in sub_title
+
+
+async def test_the_host_pane_says_when_the_supervisor_runs_code_from_before_a_change(monkeypatch):
+    moved = {"v": False}
+    monkeypatch.setattr(devmode, "supervisor_code_moved", lambda: moved["v"])
+    async with tui.DevModeTui().run_test() as pilot:
+        await pilot.pause()
+        app = cast(tui.DevModeTui, pilot.app)
+        pane = app.query_one("#host-status", tui.Static)
+        app._render_host_status()
+        assert "fy host restart" not in _text(pane)
+        moved["v"] = True
+        app._render_host_status()
+        shown = _text(pane)
+    assert "supervisor" in shown and "`fy host restart`" in shown
