@@ -21,6 +21,10 @@ export FOLDYARD_STATE_DIR="$N/state"
 export FY_BASE_VM_NAME=fy-ci-base
 export FY_BASE_VM_STAMP="$N/fy-ci-base-vm.json"
 export UV_PROJECT_ENVIRONMENT="$N/venv"
+# The L1's Fedora ships Python 3.15 as python3, before zstandard, markupsafe, cffi and friends have
+# wheels for it, and the L1 has no compiler to build them. uv fetches this one for the venv: Fedora's
+# uv sets python-downloads = "manual" in /etc/uv/uv.toml, which the environment overrides.
+export UV_PYTHON=3.14 UV_PYTHON_DOWNLOADS=automatic
 unset FY_E2E_MODULES CONTAINER_HOST
 
 say() { echo "▶ [$(date +%H:%M:%S)] $*"; }
