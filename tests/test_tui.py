@@ -3921,3 +3921,40 @@ async def test_the_host_pane_says_when_the_supervisor_runs_code_from_before_a_ch
         app._render_host_status()
         shown = _text(pane)
     assert "supervisor" in shown and "`fy host restart`" in shown
+
+
+def test_a_rotation_another_tui_did_first_doesnt_lose_the_message(monkeypatch, tmp_path):
+    # Two TUIs of one project share tui.log: one finds it over the cap, the other rotates it before
+    # the first does. The first's message still lands, in the fresh file.
+    path = tmp_path / "tui.log"
+    path.write_text("x" * 300)
+    monkeypatch.setattr(tui, "TUI_LOG_MAX", 200)
+    real_replace = type(path).replace
+
+    def raced(self, target):
+        real_replace(self, target)  # the other TUI got there first…
+        return real_replace(self, target)  # …so this one finds nothing to move
+
+    monkeypatch.setattr(type(path), "replace", raced)
+    tui._record(path, "error", "still here")
+    assert "still here" in path.read_text()
+
+
+def test_main_takes_the_code_baseline_before_the_terminal_probe(monkeypatch):
+    # The theme probe can wait: code that moves during it must still read as moved.
+    order: list[str] = []
+    monkeypatch.setattr(tui.codeident, "fingerprint", lambda p=None: order.append("fp") or "A")
+    monkeypatch.setattr(tui, "_detect_terminal_theme", lambda: order.append("theme"))
+    built: dict = {}
+
+    class App:
+        def __init__(self, start_theme=None, code_baseline=None):
+            built["baseline"] = code_baseline
+
+        def run(self):
+            pass
+
+    monkeypatch.setattr(tui, "DevModeTui", App)
+    monkeypatch.setattr(devmode, "in_box", lambda: False)
+    tui.main()
+    assert order[:2] == ["fp", "theme"] and built["baseline"] == "A"

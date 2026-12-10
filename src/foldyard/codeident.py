@@ -53,14 +53,17 @@ def fingerprint(package: Path | None = None) -> str:
 
 
 def _stats(package: Path) -> str:
-    """Each file's path, mtime and size, hashed: what a look costs when nothing changed."""
+    """Each file's path, mtime, change time and size, hashed: what a look costs when nothing
+    changed. The change time because `cp -p` or a restore can put an edited file's old size and
+    mtime back, and nothing can set it back."""
     digest = hashlib.sha256()
     for f in _files(package):
         try:
             st = f.stat()
         except OSError:  # gone between the listing and the stat: the next look sees it gone
             continue
-        digest.update(f"{f.relative_to(package)}\0{st.st_mtime_ns}\0{st.st_size}\n".encode())
+        meta = f"{st.st_mtime_ns}\0{st.st_ctime_ns}\0{st.st_size}"
+        digest.update(f"{f.relative_to(package)}\0{meta}\n".encode())
     return digest.hexdigest()
 
 
@@ -81,9 +84,10 @@ class Watch:
 
     def moved(self) -> bool:
         """True while the code on disk differs from the baseline. Re-hashed only when a file's
-        path, mtime or size changed since the last look, so an idle look reads nothing. A look
-        that fails (a checkout removed a directory under the walk) keeps the last answer, and the
-        next look asks again: it never raises into a supervisor's tick or a TUI's timer."""
+        path, mtime, change time or size changed since the last look, so an idle look reads
+        nothing. A look that fails (a checkout removed a directory under the walk) keeps the last
+        answer, and the next look asks again: it never raises into a supervisor's tick or a TUI's
+        timer."""
         try:
             stats = _stats(self._package)
             if stats != self._stats:

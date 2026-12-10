@@ -107,3 +107,12 @@ def test_a_walk_that_fails_keeps_the_last_answer_and_asks_again(tmp_path, monkey
     monkeypatch.setattr(codeident, "_stats", gone)
     assert watch.moved() is True
     assert codeident.Watch(package=pkg).moved() is False  # built mid-checkout: no raise
+
+
+def test_a_watch_sees_a_same_size_edit_whose_old_mtime_was_put_back(tmp_path):
+    # `cp -p` or a restore can leave an edited file with its old size and mtime: the change time
+    # still moves (nothing sets it back), so the look re-hashes.
+    pkg = _package(tmp_path)
+    watch = codeident.Watch(codeident.fingerprint(pkg), pkg)
+    _rewrite_keeping_mtime(pkg / "a.py", "x = 2\n")
+    assert watch.moved()

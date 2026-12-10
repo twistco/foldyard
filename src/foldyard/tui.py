@@ -181,8 +181,14 @@ def _record(path: Path, severity: str, message: str, exc: BaseException | None =
     stamp = datetime.now().astimezone().isoformat(timespec="seconds")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists() and path.stat().st_size > TUI_LOG_MAX:
+    except OSError:
+        return
+    try:
+        if path.stat().st_size > TUI_LOG_MAX:
             path.replace(path.with_name(path.name + ".1"))
+    except OSError:  # none yet, or another TUI of this project rotated it first: append anyway
+        pass
+    try:
         with path.open("a", encoding="utf-8") as f:
             f.write(f"{stamp} {severity} {term.printable_lines(text)}\n")
     except OSError:
@@ -694,14 +700,15 @@ class DevModeTui(App):
     #cf-hint { color: $text-muted; height: auto; margin-top: 1; }
     """
 
-    def __init__(self, start_theme: str | None = None) -> None:
+    def __init__(self, start_theme: str | None = None, code_baseline: str | None = None) -> None:
         super().__init__()
         # Theme to adopt on mount (the terminal's system light/dark, detected in `main` before we
         # took over the terminal); None ⇒ keep Textual's default. Applied in on_mount, not here,
         # so the reactive's watcher runs against a live app.
         self._start_theme = start_theme
         # The code on disk as this TUI found it (_check_code), and whether it has moved since.
-        self._code_watch = codeident.Watch()
+        # ``code_baseline``: its fingerprint as `main` took it, before anything that can wait.
+        self._code_watch = codeident.Watch(code_baseline)
         self._code_moved = False
         # Where _toast keeps what it said (_record): taken once, so no binding a worker or the
         # selected worktree holds can move it.
@@ -2807,9 +2814,12 @@ def main() -> int:
     """`foldyard tui` entry point."""
     if devmode.in_box():
         raise SystemExit("✗ the TUI runs ON YOUR COMPUTER (mode changes only happen there).")
+    # The code this process imported, fingerprinted before the theme probe below can wait: code
+    # that moves during it then reads as moved (DevModeTui._check_code).
+    baseline = codeident.fingerprint()
     # Detect the terminal's light/dark theme BEFORE Textual grabs the terminal, then let the app
     # adopt it on mount (so the TUI follows the system theme like cmux does).
-    DevModeTui(start_theme=_detect_terminal_theme()).run()
+    DevModeTui(start_theme=_detect_terminal_theme(), code_baseline=baseline).run()
     return 0
 
 
