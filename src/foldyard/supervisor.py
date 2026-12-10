@@ -32,7 +32,6 @@ import contextlib
 import dataclasses
 import enum
 import fcntl
-import hashlib
 import json
 import os
 import shutil
@@ -50,6 +49,7 @@ from shutil import which
 from . import (
     allowlist,
     attribution,
+    codeident,
     config,
     configpin,
     credscope,
@@ -183,36 +183,44 @@ _fingerprint: str | None = None
 
 
 def _code_fingerprint() -> str:
-    """Cheap identity of the RUNNING foldyard code: a hash over the CONTENTS of every file in
-    this package (keyed by relpath + size) plus the interpreter path. Hashing contents — not just
-    (size, mtime) metadata — guarantees any code edit flips the fingerprint even when mtime is
-    unreliable (a `git checkout` / `cp -p` can restore an old timestamp on same-size content).
-    Editable installs (the normal `just install`) point this at the source checkout, so
+    """Cheap identity of the RUNNING foldyard code (:func:`codeident.fingerprint`), taken once per
+    process. Editable installs (the normal `just install`) point it at the source checkout, so
     editing/updating foldyard changes it. The supervisor stamps it into the singleton lock at
     startup so launchers (`fy host`, `fy up` via ``ensure_background``) can tell a CURRENT
     supervisor from a STALE one — a long-lived supervisor computes daemon specs/allowlists from the
     code loaded at ITS start (the minter-allowlist-snapshot class of bug), and nothing short of a
-    restart refreshes that. Best-effort: an unreadable file is skipped rather than crashing a
-    launch path."""
+    restart refreshes that. A running supervisor watches for the same change (:func:`_check_code`).
+    """
     global _fingerprint
     if _fingerprint is None:
-        digest = hashlib.sha256(sys.executable.encode())
-        pkg = Path(__file__).resolve().parent
-        for f in sorted(pkg.rglob("*")):
-            if "__pycache__" in f.parts:
-                continue
-            try:
-                if not f.is_file():
-                    continue
-                data = f.read_bytes()
-            except OSError:
-                continue
-            # relpath + size act as an unambiguous length-prefixed delimiter before the content
-            digest.update(f"{f.relative_to(pkg)}:{len(data)}:".encode())
-            digest.update(data)
-            digest.update(b"\n")
-        _fingerprint = digest.hexdigest()[:16]
+        _fingerprint = codeident.fingerprint()
     return _fingerprint
+
+
+# Watches this supervisor's code on disk against the fingerprint it started with (_check_code),
+# made at the first tick; and whether the log has said it moved, which it says once per process.
+_code_watch: codeident.Watch | None = None
+_code_moved_said = False
+
+
+def _check_code() -> bool:
+    """Whether foldyard's code on disk differs from what this supervisor started with: published
+    each tick (``code_moved`` in the readiness record), so `fy tui` can say to restart it. The
+    first time it does, the log says so too, ONCE for the life of the process however often the
+    code moves after. The supervisor keeps running what it loaded: the next `fy up`, `fy box up`
+    or `fy host restart` replaces it (:func:`_holder_stale_reason`), and an operator who hasn't
+    run one would otherwise learn of the mismatch only when an import fails between the two."""
+    global _code_watch, _code_moved_said
+    if _code_watch is None:
+        _code_watch = codeident.Watch(_code_fingerprint())
+    moved = _code_watch.moved()
+    if moved and not _code_moved_said:
+        _code_moved_said = True
+        log(
+            "foldyard's code changed on disk since this supervisor started; it keeps running the "
+            "code it loaded. `fy host restart` (or the next `fy up`) runs the new code."
+        )
+    return moved
 
 
 def acquire_singleton() -> bool:
@@ -1696,6 +1704,7 @@ def reconcile_once(children: dict[str, Child], nagged: dict[str, float]) -> None
     # stops refreshing it and goes stale within HEARTBEAT_STALE_SECONDS. Project-level, not the
     # per-worktree mirror, so a worktree whose box is down doesn't read as a wedged supervisor.
     _stamp_heartbeat()
+    code_moved = _check_code()
 
     # Re-read host.env every tick so a keyless token captured AFTER the supervisor started (e.g. the
     # `fy up` → capture-prompt ordering, or a token added from another session while this supervisor
@@ -1828,7 +1837,7 @@ def reconcile_once(children: dict[str, Child], nagged: dict[str, float]) -> None
             "state": state,
             "detail": detail,
         }
-    _publish_ready(active, jobs, unserved)
+    _publish_ready(active, jobs, unserved, code_moved=code_moved)
 
 
 def _port_sharers(desired: dict[str, dict], children: dict[str, Child]) -> dict[str, str]:
@@ -2173,14 +2182,19 @@ def check_liveness(
 
 
 def _publish_ready(
-    worktrees: list[str], jobs: dict[str, dict], unserved: dict[str, str] | None = None
+    worktrees: list[str],
+    jobs: dict[str, dict],
+    unserved: dict[str, str] | None = None,
+    *,
+    code_moved: bool = False,
 ) -> None:
     """Write this tick's readiness record (``config.supervisor_ready_file``) — what a launch waits
     on (:func:`await_ready`). Every job the supervisor runs reports here: today its daemons; a job
     that isn't a daemon (a pull thread, say) adds its own ``{label, worktree, state, detail}`` row
     (``worktree`` None: the whole project's). ``unserved``: the worktrees it picked up but runs
     nothing for, each with why — a launch that needs one refuses with that, never reads its
-    empty job list as ready."""
+    empty job list as ready. ``code_moved``: foldyard's code on disk is no longer what this
+    supervisor runs (:func:`_check_code`)."""
     path = config.supervisor_ready_file()
     record = {
         "pid": os.getpid(),
@@ -2188,6 +2202,7 @@ def _publish_ready(
         "worktrees": worktrees,
         "unserved": unserved or {},
         "jobs": jobs,
+        "code_moved": code_moved,
     }
     tmp = path.with_name(path.name + ".tmp")
     try:

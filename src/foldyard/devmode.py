@@ -581,6 +581,20 @@ def blocked_daemons() -> dict[str, dict]:
     return {name: entry for name, entry in raw.items() if isinstance(entry, dict)}
 
 
+def supervisor_code_moved() -> bool:
+    """Does the host supervisor say foldyard's code on disk is no longer what it runs
+    (``code_moved`` in its readiness record, ``supervisor._check_code``)? Then it wants a
+    `fy host restart`. Host-side only, and, as with :func:`blocked_daemons`, only while a live
+    supervisor stands behind the claim. A record without the field (an older supervisor) is no."""
+    if in_box():
+        return False
+    age = heartbeat_age()
+    if age is None or age > HEARTBEAT_STALE_SECONDS:
+        return False
+    record = _load(config.supervisor_ready_file())
+    return isinstance(record, dict) and record.get("code_moved") is True
+
+
 def daemon_status(mode: dict) -> dict[str, dict]:
     """name → {label, port, up[, blocked]} for every daemon ``mode`` demands. ``up`` is a live
     connect to the port from here; ``blocked`` is the supervisor's published gate reason, which

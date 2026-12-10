@@ -44,7 +44,10 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+import traceback
 from collections.abc import Callable
+from datetime import datetime
+from pathlib import Path
 from typing import cast
 
 from rich.markup import escape
@@ -72,7 +75,7 @@ from textual.widgets import (
 )
 from textual.widgets.tree import TreeNode
 
-from . import allowlist, config, configpin, devmode, term
+from . import allowlist, codeident, config, configpin, devmode, term
 from .plugins import DoctorFix, PanelData, PanelGroup, PanelTree, TuiPanel, registry
 
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -161,6 +164,35 @@ def _tail_text(path, max_bytes: int = 32 * 1024, max_lines: int = 300) -> str:
         return ""
     text = data.decode("utf-8", "replace")
     return "\n".join(text.splitlines()[-max_lines:])
+
+
+TUI_LOG_MAX = 1 << 20  # past this, tui.log rolls over to tui.log.1 (one older file, no more)
+
+
+def _record(path: Path, severity: str, message: str, exc: BaseException | None = None) -> None:
+    """Append what a toast said, and the traceback of ``exc`` if there is one, to ``path``
+    (:func:`config.tui_log_file`): a toast is gone in seconds, and the TUI catches every exception
+    its workers raise, so without this the only trace of a failure is on screen. Shown inert
+    (:func:`term.printable_lines`): the message can carry a name the box chose, and the file is
+    read in a terminal. Best-effort: a log that can't be written never costs the TUI."""
+    text = message
+    if exc is not None:
+        text += "\n" + "".join(traceback.format_exception(exc)).rstrip("\n")
+    stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
+    try:
+        if path.stat().st_size > TUI_LOG_MAX:
+            path.replace(path.with_name(path.name + ".1"))
+    except OSError:  # none yet, or another TUI of this project rotated it first: append anyway
+        pass
+    try:
+        with path.open("a", encoding="utf-8") as f:
+            f.write(f"{stamp} {severity} {term.printable_lines(text)}\n")
+    except OSError:
+        pass
 
 
 def _detect_terminal_theme(timeout: float = 0.2) -> str | None:
@@ -668,12 +700,19 @@ class DevModeTui(App):
     #cf-hint { color: $text-muted; height: auto; margin-top: 1; }
     """
 
-    def __init__(self, start_theme: str | None = None) -> None:
+    def __init__(self, start_theme: str | None = None, code_baseline: str | None = None) -> None:
         super().__init__()
         # Theme to adopt on mount (the terminal's system light/dark, detected in `main` before we
         # took over the terminal); None ⇒ keep Textual's default. Applied in on_mount, not here,
         # so the reactive's watcher runs against a live app.
         self._start_theme = start_theme
+        # The code on disk as this TUI found it (_check_code), and whether it has moved since.
+        # ``code_baseline``: its fingerprint as `main` took it, before anything that can wait.
+        self._code_watch = codeident.Watch(code_baseline)
+        self._code_moved = False
+        # Where _toast keeps what it said (_record): taken once, so no binding a worker or the
+        # selected worktree holds can move it.
+        self._log_file = config.tui_log_file()
         # Plugin-contributed tabs (data-only TuiPanels) — snapshot once; the panels are
         # static, only their data changes (refreshed on a timer). The TUI names no specific
         # credential mechanism: the proxy's Network Log arrives via this hook like any other.
@@ -808,14 +847,42 @@ class DevModeTui(App):
         self.set_interval(3.0, self.refresh_mode)
         self.set_interval(1.0, self.refresh_panels)
         self.set_interval(5.0, self.refresh_workspaces)
+        self.set_interval(5.0, self._check_code)
+
+    _CODE_MOVED = (
+        "foldyard's code changed on disk since this TUI started: quit and run `fy tui` again"
+    )
+
+    def _check_code(self) -> None:
+        """Say, once, that foldyard's code on disk is no longer what this TUI started with
+        (:class:`codeident.Watch`). It keeps running, but a module it hasn't imported yet is the
+        new code beside the old it holds, and that can fail in ways that read as anything but
+        "restart me". The toast says it now; the Mode banner and the header keep saying it."""
+        if self._code_moved or not self._code_watch.moved():
+            return
+        self._code_moved = True
+        self._toast(f"⚠ {self._CODE_MOVED}", severity="warning", timeout=30)
+        self.refresh_mode()
 
     def _toast(
-        self, message: str, *, severity: SeverityLevel = "information", timeout: float | None = None
+        self,
+        message: str,
+        *,
+        severity: SeverityLevel = "information",
+        timeout: float | None = None,
+        exc: BaseException | None = None,
     ) -> None:
         """Every toast this app raises, as plain text. Most carry the box's text somewhere — a
         worktree name, the last line a `fy` verb printed, a `[[secret]]` label — and none means
         markup, so none is parsed (an escaped string isn't safe there: see _shown), and what a
-        terminal would act on is shown as its escape."""
+        terminal would act on is shown as its escape.
+
+        A warning or an error also goes in tui.log (:func:`_record`), with ``exc``'s traceback
+        when a caught exception is behind it; then the toast says where to find it."""
+        if severity != "information" or exc is not None:
+            _record(self._log_file, severity, message, exc)
+        if exc is not None:
+            message += f" (traceback in {self._log_file})"
         self.notify(term.printable_lines(message), severity=severity, timeout=timeout, markup=False)
 
     # ── left column ──────────────────────────────────────────────────────────────
@@ -1107,7 +1174,7 @@ class DevModeTui(App):
             name = ws["name"]
             drift = configpin.inspect(devmode.worktree_config("" if name == "main" else name))
         except Exception as e:  # never let the gate's own failure block starting a box
-            self._toast(f"couldn't check the adopted config ({e})", severity="warning")
+            self._toast(f"couldn't check the adopted config ({e})", severity="warning", exc=e)
             self._run_devbox(ws, verb)
             return
         if drift.pinned_exists and not drift.changed:
@@ -1119,7 +1186,7 @@ class DevModeTui(App):
             # comparison must not lose the question.
             baseline = configpin.main_baseline(drift) if not drift.pinned_exists else None
         except Exception as e:
-            self._toast(f"couldn't compare against main's config ({e})", severity="warning")
+            self._toast(f"couldn't compare against main's config ({e})", severity="warning", exc=e)
             baseline = None
 
         def _after(answer: str | None) -> None:
@@ -1140,7 +1207,7 @@ class DevModeTui(App):
                 self._start_devbox(ws, verb)
                 return
             except Exception as e:
-                self._toast(f"adopt failed: {e}", severity="error")
+                self._toast(f"adopt failed: {e}", severity="error", exc=e)
                 return
             self._toast(f"✓ adopted config for '{ws['name']}'")
             self._run_devbox(ws, verb)
@@ -1337,7 +1404,7 @@ class DevModeTui(App):
         # probed-and-failing capability (the supervisor's published claim — same source as
         # `fy mode`'s ⚠ DEGRADED and `fy up`'s closing warning), each with the fix from the
         # probe detail.
-        alarms = []
+        alarms = [f"⚠ {self._CODE_MOVED}"] if self._code_moved else []
         if any(mode.get(a) in emergency_rungs.get(a, ()) for a in rungs):
             alarms.append("⚠ EMERGENCY user-credential mode is ON — auto-reverts at expiry")
         alarms += [f"⚠ {axis} capability DEGRADED — {detail}" for axis, detail in degraded]
@@ -1345,7 +1412,8 @@ class DevModeTui(App):
         # A persistent header so a human always knows WHOSE posture is shown (and where stored).
         # Not markup, but not filtered for the terminal either: the worktree may be a box-made dir.
         self.sub_title = term.printable(
-            f"{self._active_worktree() or 'main'}  ·  {cfg.mode_file()}"
+            ("⚠ restart `fy tui`  ·  " if self._code_moved else "")
+            + f"{self._active_worktree() or 'main'}  ·  {cfg.mode_file()}"
         )
         self._render_host_status(daemons, self._active_worktree())  # this worktree's daemons
         self._render_host_log()  # the ONE supervisor's combined log (global, unbound)
@@ -1478,6 +1546,7 @@ class DevModeTui(App):
 
         def work() -> None:
             lines: list[str] = []
+            failure: Exception | None = None
             try:
                 with ticket, config.using(cfg):
                     ok = devmode.reconcile_stack(
@@ -1491,8 +1560,8 @@ class DevModeTui(App):
                     msg = f"✗ [{ws_name}] reconcile FAILED" + (f" · {tail}" if tail else "")
                     severity = "error"
             except Exception as e:  # reconcile is best-effort — never crash the TUI
-                msg, severity = f"✗ [{ws_name}] reconcile failed: {e}", "error"
-            self.call_from_thread(self._toast, msg, severity=severity)
+                msg, severity, failure = f"✗ [{ws_name}] reconcile failed: {e}", "error", e
+            self.call_from_thread(self._toast, msg, severity=severity, exc=failure)
             self.call_from_thread(self.refresh_workspaces)
 
         self.run_worker(work, thread=True)
@@ -1819,6 +1888,11 @@ class DevModeTui(App):
             )
             for name, d in sorted(daemons.items())
         ]
+        if devmode.supervisor_code_moved():
+            lines.append(
+                "⚠ the host supervisor runs foldyard code from before it changed on disk: "
+                "`fy host restart` runs the new code"
+            )
         # Plain text, never markup: a daemon's label carries an [[inject]] label (the box's text
         # once adopted), and a BLOCKED reason is the supervisor's free text.
         pane.first(Static).update(_content("\n".join(lines)))
@@ -2740,9 +2814,16 @@ def main() -> int:
     """`foldyard tui` entry point."""
     if devmode.in_box():
         raise SystemExit("✗ the TUI runs ON YOUR COMPUTER (mode changes only happen there).")
+    # The code this process imported, fingerprinted before the theme probe below can wait: code
+    # that moves during it then reads as moved (DevModeTui._check_code). A walk that fails (a
+    # checkout removing a directory under it) leaves the watch to take its own at its first look.
+    try:
+        baseline: str | None = codeident.fingerprint()
+    except OSError:
+        baseline = None
     # Detect the terminal's light/dark theme BEFORE Textual grabs the terminal, then let the app
     # adopt it on mount (so the TUI follows the system theme like cmux does).
-    DevModeTui(start_theme=_detect_terminal_theme()).run()
+    DevModeTui(start_theme=_detect_terminal_theme(), code_baseline=baseline).run()
     return 0
 
 

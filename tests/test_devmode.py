@@ -3564,3 +3564,26 @@ def test_a_profile_no_mode_can_derive_is_not_a_levels(isolated_state):
     with config.using(make_config(no_gcp)):
         assert "gcp" not in devmode.axes()
         assert not devmode.registry().compose_profiles()
+
+
+def test_the_supervisor_running_old_code_is_read_only_while_it_ticks(isolated_state, monkeypatch):
+    # What `fy tui` shows: the supervisor's own claim that its code moved, and only while a live
+    # supervisor stands behind it (past the heartbeat's limit the record is a dead one's memory).
+    ready = config.supervisor_ready_file()
+    assert devmode.supervisor_code_moved() is False  # no record
+    ready.parent.mkdir(parents=True, exist_ok=True)
+    ready.write_text(json.dumps({"pid": 1, "jobs": {}, "code_moved": True}))
+    monkeypatch.setattr(devmode, "heartbeat_age", lambda: 1.0)
+    assert devmode.supervisor_code_moved() is True
+    monkeypatch.setattr(devmode, "heartbeat_age", lambda: devmode.HEARTBEAT_STALE_SECONDS + 1)
+    assert devmode.supervisor_code_moved() is False
+    monkeypatch.setattr(devmode, "heartbeat_age", lambda: None)
+    assert devmode.supervisor_code_moved() is False
+    monkeypatch.setattr(devmode, "heartbeat_age", lambda: 1.0)
+    ready.write_text(json.dumps({"pid": 1, "jobs": {}, "code_moved": "yes"}))
+    assert devmode.supervisor_code_moved() is False  # only a real True counts
+    ready.write_text(json.dumps({"pid": 1, "jobs": {}}))  # a supervisor from before the field
+    assert devmode.supervisor_code_moved() is False
+    ready.write_text(json.dumps({"pid": 1, "jobs": {}, "code_moved": True}))
+    monkeypatch.setattr(devmode, "in_box", lambda: True)
+    assert devmode.supervisor_code_moved() is False  # host state: never read from a box

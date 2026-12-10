@@ -3821,3 +3821,162 @@ async def test_an_unregistered_card_offers_no_launch_and_reads_nothing_from_it(m
     assert read == [] and ups == []
     assert notes and "isn't registered with your computer" in notes[0]
     assert "`fy worktree add feat`" in notes[0]
+
+
+# ── what outlives a toast: the TUI's log, and code that moved under a running TUI ──────────
+
+
+def _one_toggle_set_mode(updates, ttl=None, reconcile=True, reconcile_sink=None):
+    """A ``devmode.set_mode`` whose posture moved, so the TUI reconciles off-thread."""
+    return {
+        "mode": {},
+        "expires": {},
+        "prev_posture": {"env": {"N": "0"}, "overlays": []},
+        "new_posture": {"env": {"N": "1"}, "overlays": []},
+        "prev_profiles": "",
+        "new_profiles": "1",
+    }
+
+
+async def test_a_reconcile_that_raises_leaves_its_traceback_in_the_tui_log(monkeypatch):
+    # The toast is gone in seconds: what it said, and the traceback behind it, stay in tui.log,
+    # and the toast says where that is.
+    def fake_reconcile(prev, new, sink=None):
+        raise ImportError("cannot import name 'printable' from 'foldyard.term'")
+
+    monkeypatch.setattr(devmode, "set_mode", _one_toggle_set_mode)
+    monkeypatch.setattr(devmode, "reconcile_stack", fake_reconcile)
+    async with tui.DevModeTui().run_test() as pilot:
+        await pilot.pause()
+        app = cast(tui.DevModeTui, pilot.app)
+        app.on_button_pressed(tui.Button.Pressed(_mode_button(app, "gcp", "logs")))
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        toasts = [n.message for n in app._notifications]
+        log_file = app._log_file
+    assert log_file == config.tui_log_file()
+    log = log_file.read_text()
+    assert "reconcile failed" in log and "cannot import name 'printable'" in log
+    assert "Traceback (most recent call last)" in log and "fake_reconcile" in log
+    failed = next(t for t in toasts if "reconcile failed" in t)
+    assert str(log_file) in failed
+
+
+def test_the_tui_log_shows_the_boxs_text_inert_and_stays_bounded(monkeypatch, tmp_path):
+    path = tmp_path / "tui.log"
+    tui._record(path, "error", f"✗ [{_EVIL}] reconcile failed")
+    written = path.read_text()
+    assert all(c.isprintable() or c == "\n" for c in written), repr(written)
+    assert _EVIL_SHOWN in written
+    # Past its cap the log rolls over to one older file instead of growing without end.
+    monkeypatch.setattr(tui, "TUI_LOG_MAX", 200)
+    for i in range(20):
+        tui._record(path, "warning", f"line {i} " + "x" * 40)
+    assert path.stat().st_size <= 200 + 100
+    assert "line 19" in path.read_text()
+    assert path.with_name(path.name + ".1").exists()
+
+
+async def test_a_tui_whose_code_changed_on_disk_says_to_restart_once(monkeypatch):
+    # `just pin` or an upgrade moves the code under a running TUI: what it already imported is
+    # the old code, what it imports next is the new, and a mismatched name fails at that import.
+    # The TUI says so, once, before that becomes a puzzle.
+    class Watch:
+        answer = False
+
+        def moved(self) -> bool:
+            return self.answer
+
+    watch = Watch()
+    monkeypatch.setattr(tui.codeident, "Watch", lambda *a, **k: watch)
+    async with tui.DevModeTui().run_test() as pilot:
+        await pilot.pause()
+        app = cast(tui.DevModeTui, pilot.app)
+        app._check_code()
+        await pilot.pause()
+        assert not any("changed on disk" in n.message for n in app._notifications)
+        watch.answer = True
+        app._check_code()
+        app._check_code()
+        app.refresh_mode()
+        await pilot.pause()
+        toasts = [n.message for n in app._notifications if "fy tui" in n.message]
+        banner = _text(app.query_one("#banner", tui.Static))
+        sub_title = app.sub_title
+    assert len(toasts) == 1 and "changed on disk" in toasts[0]
+    assert "fy tui" in banner and "changed on disk" in banner
+    assert "restart" in sub_title
+
+
+async def test_the_host_pane_says_when_the_supervisor_runs_code_from_before_a_change(monkeypatch):
+    moved = {"v": False}
+    monkeypatch.setattr(devmode, "supervisor_code_moved", lambda: moved["v"])
+    async with tui.DevModeTui().run_test() as pilot:
+        await pilot.pause()
+        app = cast(tui.DevModeTui, pilot.app)
+        pane = app.query_one("#host-status", tui.Static)
+        app._render_host_status()
+        assert "fy host restart" not in _text(pane)
+        moved["v"] = True
+        app._render_host_status()
+        shown = _text(pane)
+    assert "supervisor" in shown and "`fy host restart`" in shown
+
+
+def test_a_rotation_another_tui_did_first_doesnt_lose_the_message(monkeypatch, tmp_path):
+    # Two TUIs of one project share tui.log: one finds it over the cap, the other rotates it before
+    # the first does. The first's message still lands, in the fresh file.
+    path = tmp_path / "tui.log"
+    path.write_text("x" * 300)
+    monkeypatch.setattr(tui, "TUI_LOG_MAX", 200)
+    real_replace = type(path).replace
+
+    def raced(self, target):
+        real_replace(self, target)  # the other TUI got there first…
+        return real_replace(self, target)  # …so this one finds nothing to move
+
+    monkeypatch.setattr(type(path), "replace", raced)
+    tui._record(path, "error", "still here")
+    assert "still here" in path.read_text()
+
+
+def test_main_takes_the_code_baseline_before_the_terminal_probe(monkeypatch):
+    # The theme probe can wait: code that moves during it must still read as moved.
+    order: list[str] = []
+    monkeypatch.setattr(tui.codeident, "fingerprint", lambda p=None: order.append("fp") or "A")
+    monkeypatch.setattr(tui, "_detect_terminal_theme", lambda: order.append("theme"))
+    built: dict = {}
+
+    class App:
+        def __init__(self, start_theme=None, code_baseline=None):
+            built["baseline"] = code_baseline
+
+        def run(self):
+            pass
+
+    monkeypatch.setattr(tui, "DevModeTui", App)
+    monkeypatch.setattr(devmode, "in_box", lambda: False)
+    tui.main()
+    assert order[:2] == ["fp", "theme"] and built["baseline"] == "A"
+
+
+def test_main_starts_without_a_baseline_when_the_walk_fails(monkeypatch):
+    # A checkout removing a directory under the walk (on 3.11 the glob raises) mustn't stop
+    # `fy tui` from starting: the watch takes its baseline at its own first look instead.
+    def gone(p=None):
+        raise FileNotFoundError("plugins")
+
+    monkeypatch.setattr(tui.codeident, "fingerprint", gone)
+    monkeypatch.setattr(tui, "_detect_terminal_theme", lambda: None)
+    built: dict = {}
+
+    class App:
+        def __init__(self, start_theme=None, code_baseline=None):
+            built["baseline"] = code_baseline
+
+        def run(self):
+            pass
+
+    monkeypatch.setattr(tui, "DevModeTui", App)
+    monkeypatch.setattr(devmode, "in_box", lambda: False)
+    assert tui.main() == 0 and built["baseline"] is None
