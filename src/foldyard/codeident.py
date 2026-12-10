@@ -66,19 +66,32 @@ def _stats(package: Path) -> str:
 
 class Watch:
     """Whether the code on disk still has the ``baseline`` fingerprint: the one this process's
-    code had at its start. Without a baseline, the code as it is when the watch is made."""
+    code had at its start. Without a baseline, the code as it is when the watch is made.
+
+    The first look is taken when the watch is made, and it compares with the baseline: a
+    supervisor stamps its fingerprint at start but builds its watch at its first tick, and code
+    that moved in between is already moved."""
 
     def __init__(self, baseline: str | None = None, package: Path | None = None) -> None:
         self._package = package or _PACKAGE
-        self._stats = _stats(self._package)
-        self._baseline = baseline if baseline is not None else fingerprint(self._package)
+        self._baseline = baseline
+        self._stats: str | None = None  # nothing looked at yet: the first look hashes
         self._moved = False
+        self.moved()
 
     def moved(self) -> bool:
         """True while the code on disk differs from the baseline. Re-hashed only when a file's
-        path, mtime or size changed since the last look, so an idle look reads nothing."""
-        stats = _stats(self._package)
-        if stats != self._stats:
-            self._stats = stats
-            self._moved = fingerprint(self._package) != self._baseline
+        path, mtime or size changed since the last look, so an idle look reads nothing. A look
+        that fails (a checkout removed a directory under the walk) keeps the last answer, and the
+        next look asks again: it never raises into a supervisor's tick or a TUI's timer."""
+        try:
+            stats = _stats(self._package)
+            if stats != self._stats:
+                current = fingerprint(self._package)
+                if self._baseline is None:
+                    self._baseline = current
+                self._moved = current != self._baseline
+                self._stats = stats  # only once hashed, so a failed hash is retried
+        except OSError:
+            pass
         return self._moved

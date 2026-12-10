@@ -78,3 +78,32 @@ def test_a_watch_without_a_baseline_takes_the_code_as_it_is_now(tmp_path):
     assert not watch.moved()
     (pkg / "a.py").write_text("x = 2\n")
     assert watch.moved()
+
+
+def test_a_watch_whose_baseline_already_differs_says_so_at_once(tmp_path):
+    # The supervisor stamps its fingerprint at start and builds the watch at its first tick: code
+    # that moved in between must read as moved, without waiting for another file to change.
+    pkg = _package(tmp_path)
+    baseline = codeident.fingerprint(pkg)
+    (pkg / "a.py").write_text("x = 2\n")
+    assert codeident.Watch(baseline, pkg).moved()
+
+
+def test_a_walk_that_fails_keeps_the_last_answer_and_asks_again(tmp_path, monkeypatch):
+    # A checkout can remove a directory while the walk is in it (on 3.11 the glob raises): the
+    # supervisor's tick and the TUI's timer must not end over it.
+    pkg = _package(tmp_path)
+    watch = codeident.Watch(codeident.fingerprint(pkg), pkg)
+    (pkg / "a.py").write_text("x = 2\n")
+    real = codeident._stats
+
+    def gone(package):
+        raise FileNotFoundError(package / "plugins")
+
+    monkeypatch.setattr(codeident, "_stats", gone)
+    assert watch.moved() is False  # nothing seen yet: still the last answer
+    monkeypatch.setattr(codeident, "_stats", real)
+    assert watch.moved() is True  # the next look sees it
+    monkeypatch.setattr(codeident, "_stats", gone)
+    assert watch.moved() is True
+    assert codeident.Watch(package=pkg).moved() is False  # built mid-checkout: no raise
