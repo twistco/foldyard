@@ -170,6 +170,9 @@ def _enter_box(monkeypatch, tmp_path):
     monkeypatch.delenv("HTTPS_PROXY", raising=False)
     monkeypatch.delenv("https_proxy", raising=False)
     monkeypatch.setattr(verify, "_probe_push", lambda host, port: _REFUSED_ANSWER)
+    # The seccomp row reads the test process's own /proc/self/status: a CI runner's job process
+    # has no filter, a container's does. Pinned to a box's; its own tests vary it.
+    monkeypatch.setattr(verify, "_seccomp_mode", lambda: "2")
     return home
 
 
@@ -769,6 +772,65 @@ def test_gvisor_posture_row_checks_the_kernel_the_box_actually_runs_on(
     monkeypatch.setattr(verify, "_kernel_release", lambda: "6.19.10-300.fc44.aarch64")
     assert verify.verify() == 1
     assert "NOT under gVisor" in capsys.readouterr().out
+
+
+def test_a_box_under_a_seccomp_filter_passes(secure_engine, monkeypatch, tmp_path, capsys):
+    _enter_box(monkeypatch, tmp_path)
+    monkeypatch.delenv("FY_MACHINE_RUNTIME", raising=False)
+    assert verify.verify() == 0
+    assert "box runs under a seccomp filter (Seccomp: 2)" in capsys.readouterr().out
+
+
+def test_a_box_without_a_seccomp_filter_is_fail(secure_engine, monkeypatch, tmp_path, capsys):
+    _enter_box(monkeypatch, tmp_path)
+    monkeypatch.delenv("FY_MACHINE_RUNTIME", raising=False)
+    monkeypatch.setattr(verify, "_seccomp_mode", lambda: "0")
+    assert verify.verify() == 1
+    assert "WITHOUT a seccomp filter (Seccomp: 0)" in capsys.readouterr().out
+
+
+def test_an_unreadable_seccomp_mode_is_unproven_not_a_pass(
+    secure_engine, monkeypatch, tmp_path, capsys
+):
+    _enter_box(monkeypatch, tmp_path)
+    monkeypatch.delenv("FY_MACHINE_RUNTIME", raising=False)
+    monkeypatch.setattr(verify, "_seccomp_mode", lambda: None)
+    assert verify.verify() == 1
+    assert "seccomp UNPROVEN" in capsys.readouterr().out
+
+
+def test_under_gvisor_the_seccomp_row_is_not_applicable(
+    secure_engine, monkeypatch, tmp_path, capsys
+):
+    # runsc doesn't apply the container's profile, so the box's own field reads 0 there: judged
+    # by the posture, never by the field, or every gVisor box would FAIL.
+    _enter_box(monkeypatch, tmp_path)
+    monkeypatch.setenv("FY_MACHINE_RUNTIME", "gvisor")
+    monkeypatch.setattr(verify, "_kernel_release", lambda: "4.19.0-gvisor")
+    monkeypatch.setattr(verify, "_seccomp_mode", lambda: "0")
+    assert verify.verify() == 0
+    out = capsys.readouterr().out
+    assert "seccomp: the box's syscalls go to gVisor's Sentry" in out and "FAIL" not in out, out
+
+
+@pytest.mark.parametrize(
+    ("status", "mode"),
+    [
+        ("Name:\tbash\nNoNewPrivs:\t0\nSeccomp:\t2\nSeccomp_filters:\t1\n", "2"),
+        ("Name:\tbash\nSeccomp:\t0\nSeccomp_filters:\t0\n", "0"),
+        ("Name:\tbash\n", None),  # a kernel without the field: unknown, not "none"
+    ],
+)
+def test_seccomp_mode_reads_the_seccomp_field(monkeypatch, tmp_path, status, mode):
+    path = tmp_path / "status"
+    path.write_text(status)
+    monkeypatch.setattr(verify, "_PROC_STATUS", path)
+    assert verify._seccomp_mode() == mode
+
+
+def test_seccomp_mode_of_an_unreadable_status_is_unknown(monkeypatch, tmp_path):
+    monkeypatch.setattr(verify, "_PROC_STATUS", tmp_path / "missing")
+    assert verify._seccomp_mode() is None
 
 
 def test_no_gvisor_row_without_the_posture(secure_engine, monkeypatch, tmp_path, capsys):

@@ -127,6 +127,9 @@ def test_in_box_verify_is_all_pass(repo):
         "/run/foldyard/to-box refuses a write",
     ):
         assert row in inside.out, inside.out
+    # The engine's default seccomp profile reached the box (crun applies it; the row is N/A only
+    # under gVisor, which this module doesn't run).
+    assert "box runs under a seccomp filter (Seccomp: 2)" in inside.out, inside.out
 
 
 def test_another_checkouts_dependency_dir_is_masked_read_only_with_the_note(repo):

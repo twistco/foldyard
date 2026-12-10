@@ -110,6 +110,11 @@ foldyard's surface splits by *where it can be validated*:
      `fy machine host-firewall` printed run verbatim, then `fy up` passes; the host table on the
      VM's own slice, the unit active, direct guest egress refused, DNS resolving, the proxy the way
      out, the api still served, and the stale-provisioning refusal.
+   - `test_cloud_metadata_e2e.py` — the cloud metadata address, 169.254.169.254: the module serves
+     it itself (an alias on your computer's loopback, `sudo -n`, and a listener counting what
+     arrives), a container's direct dial reaches it without the VM firewall (the positive control)
+     and nothing does with `[machine] firewall`, directly or through the proxy, whose egress log
+     shows the proxied attempt refused as local.
    - `test_host_daemons_e2e.py` — the supervisor with the zero-secret rig
      ([docs/testing-modes.md](../testing-modes.md)): mode on → fake minter up + the overlay
      re-rendered, blocked-daemons empty; mode off.

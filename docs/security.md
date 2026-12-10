@@ -247,6 +247,11 @@ only the VM-boundary checks run. What it checks:
   (by `EROFS`, `EPERM` or `EACCES` — any refusal counts), since the guest's own `ro` flag is one
   remount away for root in the VM. Inside the box, the box's own `/run/foldyard/to-box` must refuse
   a write too.
+- **Seccomp** (inside the box): the box runs under a syscall filter (`Seccomp: 2` in
+  `/proc/self/status`), the engine's default profile. A box created `--privileged` or with
+  `seccomp=unconfined` has none, and every syscall it makes reaches the VM kernel: on the day a
+  kernel bug is published, the filter is what narrows the way in. Under gVisor the row reads `N/A`:
+  the box's syscalls go to gVisor's own kernel, which runsc confines with a filter of its own.
 - **Credential checks** (inside the box): no SSH agent forwarded, no git-credential bridge to your
   computer (`GIT_ASKPASS`, or a git `credential.helper` that calls back through Dev Containers), no
   editor-attach bridge sockets in `/tmp`, `/tmp/user/*`, `$XDG_RUNTIME_DIR` or `$TMPDIR`, no

@@ -474,6 +474,22 @@ def _kernel_release() -> str:
     return os.uname().release
 
 
+_PROC_STATUS = Path("/proc/self/status")
+
+
+def _seccomp_mode() -> str | None:
+    """This process's ``Seccomp:`` field (``0`` none, ``1`` strict, ``2`` a filter), which every
+    process in the box inherits from the container's; None when it can't be read."""
+    try:
+        text = _PROC_STATUS.read_text()
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("Seccomp:"):
+            return line.split(":", 1)[1].strip()
+    return None
+
+
 def _host_credential_helper(rep: _Report, checkout: Path) -> None:
     """No git credential helper the box's git would run asks the HOST. Read the way that git
     reads it — in the checkout (local + worktree config), no scope flag (system, global, XDG), the
@@ -529,6 +545,25 @@ def _box_posture(rep: _Report, env: dict) -> None:
             rep.bad(
                 f"box is NOT under gVisor — kernel {kernel} is the VM's "
                 "([machine].runtime not applied)"
+            )
+
+    # The box's syscall filter: the engine's default seccomp profile, which the box keeps unless
+    # it was created `--privileged` or with `seccomp=unconfined` (by hand, or by a plugin's args).
+    # The day a kernel n-day drops, it is what narrows the box's way into the VM kernel. Under
+    # gVisor the box's syscalls are served by the Sentry, which runsc confines with its own filter,
+    # and runsc doesn't apply the container's profile: the guarantee is met at that layer instead.
+    if os.environ.get("FY_MACHINE_RUNTIME") == "gvisor":
+        rep.na("seccomp: the box's syscalls go to gVisor's Sentry, not the VM kernel")
+    else:
+        mode = _seccomp_mode()
+        if mode in ("1", "2"):
+            rep.ok(f"box runs under a seccomp filter (Seccomp: {mode})")
+        elif mode is None:
+            rep.bad("couldn't read the box's seccomp mode (/proc/self/status) — seccomp UNPROVEN")
+        else:
+            rep.bad(
+                f"box runs WITHOUT a seccomp filter (Seccomp: {mode}) — every syscall reaches the "
+                "VM kernel (created --privileged, or with seccomp=unconfined?)"
             )
 
     # The editor attach's host bridges (docs/security.md § fy verify). VS Code's Dev Containers
