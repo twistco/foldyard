@@ -2783,6 +2783,21 @@ def _rendered_services(
     return {s.strip() for s in proc.stdout.splitlines() if s.strip()}
 
 
+def _sweepable_services(ctx: Context, extra_profiles: list[str] | None = None) -> set[str]:
+    """The service names :func:`_orphan_project_images` decomposes against: the render's, plus
+    every profile-gated one whatever profiles are on (:func:`_service_profiles`). A removed
+    worktree's image of a service behind a profile that's off (an e2e app a recipe builds per run)
+    would otherwise never decompose, and leak. Unreadable profiles leave the render's alone; an
+    unrenderable config stays ``set()``, which keeps everything."""
+    services = _rendered_services(ctx, extra_profiles)
+    if not services:
+        return services
+    try:
+        return services | set(_service_profiles(ctx))
+    except Exception:
+        return services
+
+
 def _live_projects(ctx: Context) -> set[str] | None:
     """Compose project names that still have a checkout: the main project plus one per
     REGISTERED git worktree. ``None`` = the list couldn't be read, and callers then sweep
@@ -2891,7 +2906,7 @@ def reclaim(ctx: Context, extra_profiles: list[str] | None = None, *, force: boo
     _run(cmd, env=ctx.env)
     live = _live_projects(ctx)
     if live is not None:
-        orphans = _orphan_project_images(ctx, _rendered_services(ctx, extra_profiles), live)
+        orphans = _orphan_project_images(ctx, _sweepable_services(ctx, extra_profiles), live)
         if orphans:
             print(f"  {len(orphans)} image(s) belong to removed worktrees — dropping those too")
             _err(f"+ {eng} rmi " + " ".join(orphans))

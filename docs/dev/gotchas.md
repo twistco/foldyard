@@ -125,6 +125,7 @@
   build out from under it. *Removed worktrees' images are a separate sweep* — they're TAGGED
   (`{prefix}-{wt}_{svc}`), so prune can never see them, and `worktree remove` doesn't drop them
   either (it can't: reaping images is exactly the thing that must not race a live build). The parse
-  is by rendered service name, both separators, keeping anything ambiguous — see
-  `_orphan_project_images`, and note `{prefix}-{service}` (main, docker spelling) has the same shape
-  as `{prefix}-{worktree}-{service}`.
+  is by service name, both separators, keeping anything ambiguous. The names are the render's plus
+  every profile-gated service, since a profile that's off leaves its services out of the render
+  (`_sweepable_services`) — see `_orphan_project_images`, and note `{prefix}-{service}` (main,
+  docker spelling) has the same shape as `{prefix}-{worktree}-{service}`.
