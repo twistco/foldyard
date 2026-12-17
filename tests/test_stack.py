@@ -2065,6 +2065,63 @@ def test_orphan_images_keep_live_projects_and_ambiguous_names(fake_repo, monkeyp
     ]
 
 
+def _sweep_rmis(monkeypatch, listing: list[str], service_profiles) -> list[list[str]]:
+    """The `rmi`s a forced reclaim runs over ``listing``, with only `web` in the active render and
+    ``service_profiles`` standing in for :func:`stack._service_profiles`."""
+    calls: list[list[str]] = []
+    _, headroom = _headroom_run(free_gib=40.0)
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        proc = headroom(cmd, **kw)
+        if cmd[1:2] == ["images"]:
+            proc.stdout = "\n".join(listing)
+        return proc
+
+    monkeypatch.setattr(stack.subprocess, "run", fake_run)
+    monkeypatch.setattr(stack, "_live_projects", lambda ctx: {"tangible-podman"})
+    monkeypatch.setattr(stack, "_rendered_services", lambda ctx, extra=None, deadline=None: {"web"})
+    monkeypatch.setattr(stack, "_service_profiles", service_profiles)
+    stack.reclaim(stack.resolve(), force=True)
+    return [c for c in calls if c[1:2] == ["rmi"]]
+
+
+def test_reclaim_sweeps_a_removed_worktrees_image_of_a_profile_gated_service(
+    fake_repo, monkeypatch
+):
+    # A service behind a profile no one has on (an `e2e` app a recipe builds and removes per run)
+    # isn't in the active render, so its name never decomposed and every removed worktree's copy
+    # leaked: four 2.6 GB images on one store.
+    listing = [
+        "localhost/tangible-podman_e2e-app:latest",
+        "localhost/tangible-podman-gone_e2e-app:latest",
+        "localhost/tangible-podman-gone_web:latest",
+    ]
+    rmis = _sweep_rmis(monkeypatch, listing, lambda ctx, timeout=None: {"e2e-app": ["e2e"]})
+    assert rmis == [
+        [
+            "podman",
+            "rmi",
+            "localhost/tangible-podman-gone_e2e-app:latest",
+            "localhost/tangible-podman-gone_web:latest",
+        ]
+    ]
+
+
+def test_reclaim_still_sweeps_the_rendered_services_when_the_profiles_cant_be_read(
+    fake_repo, monkeypatch
+):
+    def unreadable(ctx, timeout=None):
+        raise OSError("the VM couldn't read compose.yml as a compose file")
+
+    listing = [
+        "localhost/tangible-podman-gone_e2e-app:latest",
+        "localhost/tangible-podman-gone_web:latest",
+    ]
+    rmis = _sweep_rmis(monkeypatch, listing, unreadable)
+    assert rmis == [["podman", "rmi", "localhost/tangible-podman-gone_web:latest"]]
+
+
 def test_orphan_images_sweep_nothing_without_a_service_list(fake_repo, monkeypatch):
     # An unrenderable compose config leaves every name undecomposable. Fail-safe: keep
     # everything (the alternative is guessing where a project name ends).
