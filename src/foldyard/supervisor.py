@@ -34,6 +34,7 @@ import enum
 import fcntl
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -80,6 +81,96 @@ BOUNCE_TERM_WAIT = 20.0
 BOUNCE_KILL_WAIT = 5.0
 
 
+# The log is every child daemon's output too, so one runaway child could fill the disk: a mitmproxy
+# crash loop wrote 52k tracebacks, each repeating a ~190 KB request-body chunk, 10 GB in an hour
+# (2026-12-14). So a line is cut past LOG_LINE_MAX bytes, and the file rotates past LOG_MAX_BYTES
+# to a dated backup (``config.rotated_logs``' naming, as the egress log's), keeping LOG_BACKUPS.
+LOG_LINE_MAX = 8 * 1024
+LOG_MAX_BYTES = 16 << 20
+LOG_BACKUPS = 3
+_BACKUP_STAMP = re.compile(r"\d{8}T\d{6}Z")
+
+
+class _LogLines:
+    """A byte stream cut into ISO-8601-stamped lines (UTC), each at most :data:`LOG_LINE_MAX` bytes
+    after its stamp: a longer one keeps its head and says how many bytes were cut. A line still
+    arriving is held back, so a stamp never lands mid-line, and only its first LOG_LINE_MAX bytes
+    are held, so a line that never ends can't grow the supervisor."""
+
+    def __init__(self) -> None:
+        self._head = b""
+        self._cut = 0
+
+    @property
+    def held(self) -> bytes:
+        return self._head
+
+    def feed(self, data: bytes) -> bytes:
+        out = b""
+        while True:
+            end = data.find(b"\n")
+            part = data if end < 0 else data[:end]
+            room = LOG_LINE_MAX - len(self._head)
+            self._head += part[:room]
+            self._cut += max(0, len(part) - room)
+            if end < 0:
+                return out
+            out += self._line()
+            data = data[end + 1 :]
+
+    def _line(self) -> bytes:
+        line = self._head
+        if self._cut:
+            line += f" … [{self._cut} more bytes cut]".encode()
+        self._head, self._cut = b"", 0
+        stamp = datetime.now(UTC).isoformat(timespec="milliseconds")
+        return stamp.encode() + b" " + line + b"\n"
+
+
+def _rotation_stamp() -> str:
+    return datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+
+
+class _RotatingLog:
+    """The supervisor's log file, moved aside to ``<stem>.<UTC-stamp><suffix>`` once it grows past
+    :data:`LOG_MAX_BYTES`, with the oldest of those pruned to :data:`LOG_BACKUPS`. Only files named
+    that way are pruned: an operator's own copy beside it stays. Other processes' lines
+    (:func:`append_log`) open the file by name, so one racing a rotation lands in the backup.
+    Every failure is swallowed: logging must never stop the supervisor."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._file = open(path, "ab", buffering=0)
+
+    def write(self, data: bytes) -> None:
+        try:
+            self._file.write(data)
+            if os.fstat(self._file.fileno()).st_size > LOG_MAX_BYTES:
+                self._rotate()
+        except OSError:
+            pass
+
+    def _rotate(self) -> None:
+        path = self.path
+        backup = path.with_name(f"{path.stem}.{_rotation_stamp()}{path.suffix}")
+        if backup.exists():
+            return  # a second rotation within the second: the next write tries again
+        os.replace(path, backup)
+        self._file.close()
+        self._file = open(path, "ab", buffering=0)
+        self._file.write(
+            _LogLines().feed(f"[host] log rotated: earlier lines are in {backup.name}\n".encode())
+        )
+        ours = [
+            p
+            for p in config.rotated_logs(path)
+            if _BACKUP_STAMP.fullmatch(p.name[len(path.stem) + 1 : -len(path.suffix) or None])
+        ]
+        for old in ours[: max(0, len(ours) - LOG_BACKUPS)]:
+            with contextlib.suppress(OSError):
+                old.unlink()
+
+
 def tee_stdio_to_logfile() -> None:
     """Mirror this process's stdout+stderr — AND its child daemons' (mitmdump etc.), which inherit
     the fds — to ``host-supervisor.log``, while keeping whatever the parent gave us (a terminal for
@@ -87,12 +178,14 @@ def tee_stdio_to_logfile() -> None:
     log pane + a post-mortem ALWAYS have the proxy's output, however the supervisor was started.
 
     Done at the fd level (not just in ``log()``) so the children's output is captured too. Routes
-    fd 1/2 through a pipe a daemon thread copies to both the real fd and the log file. Best-effort:
-    any failure leaves plain stdout untouched — logging must never stop the supervisor booting."""
+    fd 1/2 through a pipe a daemon thread copies to both the real fd and the log file, whose copy
+    is bounded: each line cut at :data:`LOG_LINE_MAX`, the file rotated (:class:`_RotatingLog`).
+    Best-effort: any failure leaves plain stdout untouched — logging must never stop the supervisor
+    booting."""
     try:
         log_path = config.supervisor_log_file()
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        logf = open(log_path, "ab", buffering=0)  # lives for the process lifetime (the pump thread)
+        logf = _RotatingLog(log_path)  # lives for the process lifetime (the pump thread)
         real_out = os.dup(1)  # the terminal (fg) or /dev/null (bg) — keep writing here too
         r, w = os.pipe()
         os.dup2(w, 1)  # fd 1/2 now feed the pipe; print() + children inherit these
@@ -102,7 +195,7 @@ def tee_stdio_to_logfile() -> None:
         return  # couldn't set up the tee → carry on with plain stdout
 
     def pump() -> None:
-        buf = b""
+        lines = _LogLines()
         with os.fdopen(r, "rb", buffering=0) as pipe:
             for chunk in iter(lambda: pipe.read(4096), b""):
                 try:
@@ -112,25 +205,17 @@ def tee_stdio_to_logfile() -> None:
                 # The FILE copy (TUI tail + post-mortem) gets an ISO-8601 UTC prefix per line, so
                 # both our [host] lines and mitmdump's inherited output carry a DATE — a bare
                 # HH:MM:SS can't tell which day a line is from (this bit us on a stale run).
-                stamped, buf = _stamp_log_lines(buf + chunk)
-                try:
-                    logf.write(stamped)
-                except OSError:
-                    pass
+                logf.write(lines.feed(chunk))
 
     threading.Thread(target=pump, daemon=True).start()
 
 
 def _stamp_log_lines(buf: bytes) -> tuple[bytes, bytes]:
-    """Prefix each COMPLETE line in ``buf`` with an ISO-8601 UTC timestamp; return (stamped bytes,
-    leftover partial line). A trailing fragment with no newline is held back for the next read so a
-    stamp never lands mid-line."""
-    out = b""
-    while b"\n" in buf:
-        line, buf = buf.split(b"\n", 1)
-        stamp = datetime.now(UTC).isoformat(timespec="milliseconds")
-        out += stamp.encode() + b" " + line + b"\n"
-    return out, buf
+    """Prefix each COMPLETE line in ``buf`` with an ISO-8601 UTC timestamp, cut as
+    :class:`_LogLines` cuts it; return (stamped bytes, leftover partial line). A trailing fragment
+    with no newline is held back for the next read so a stamp never lands mid-line."""
+    lines = _LogLines()
+    return lines.feed(buf), lines.held
 
 
 def append_log(message: str) -> None:
@@ -559,8 +644,8 @@ def _inert(text: str) -> str:
 
 def logs(lines: int = 50, follow: bool = False) -> int:
     """`fy host logs [-n N] [-f]`: the supervisor's log — its own lines and every child daemon's,
-    ISO-stamped. ``-f`` keeps following (from a truncated/replaced file too) until Ctrl-C. Written
-    inert (:func:`_inert`)."""
+    ISO-stamped. ``-f`` keeps following until Ctrl-C, into the new file after a rotation and from
+    the start of a truncated one. Written inert (:func:`_inert`)."""
     if (rc := _refuse_in_box("fy host logs")) is not None:
         return rc
     path = config.supervisor_log_file()
@@ -569,7 +654,7 @@ def logs(lines: int = 50, follow: bool = False) -> int:
     except OSError:
         print(f"no supervisor log yet at {path} — `fy host restart` starts one.", file=sys.stderr)
         return 1
-    with f:
+    try:  # not `with f`: a rotation swaps `f` for the new file, and that is the one to close
         size = os.fstat(f.fileno()).st_size
         f.seek(max(0, size - max(lines, 1) * 400))  # generous per-line budget, trimmed below
         chunk = f.read()
@@ -589,12 +674,27 @@ def logs(lines: int = 50, follow: bool = False) -> int:
                     continue
                 time.sleep(0.5)
                 try:
-                    if os.stat(path).st_size < f.tell():
-                        f.seek(0)  # truncated in place
+                    now = os.stat(path)
                 except OSError:
-                    pass  # briefly missing — keep the handle, retry next poll
+                    continue  # briefly missing — keep the handle, retry next poll
+                if now.st_ino != os.fstat(f.fileno()).st_ino:
+                    # Rotated (_RotatingLog): finish the old file, then follow the new one.
+                    rest = f.read()
+                    if rest:
+                        sys.stdout.write(_inert(rest.decode(errors="replace")))
+                        sys.stdout.flush()
+                    try:
+                        replacement = open(path, "rb")
+                    except OSError:
+                        continue
+                    f.close()
+                    f = replacement
+                elif now.st_size < f.tell():
+                    f.seek(0)  # truncated in place
         except KeyboardInterrupt:
             return 0
+    finally:
+        f.close()
 
 
 def _offer_recommended() -> None:

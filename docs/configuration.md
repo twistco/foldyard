@@ -1580,7 +1580,9 @@ Per project, `~/.foldyard/<project>/` (env `FOLDYARD_STATE_DIR` relocates it):
   minus expired grants).
 - **`build-tokens.json`** — hashed secrets for live image builds, which unlock build-only grants at
   the proxy.
-- **`host-supervisor.log`** — the supervisor's combined log, including every daemon it runs.
+- **`host-supervisor.log`** — the supervisor's combined log, including every daemon it runs. Past 16
+  MiB it moves to `host-supervisor.<UTC time>.log`, and the newest three of those are kept; a line
+  longer than 8 KiB keeps its start and says how much was cut.
 - **`tui.log`** — every warning and error `fy tui` showed, with the traceback of any failure it
   caught, so a toast that's gone isn't lost (`tui.log.1` holds the previous megabyte).
 - **`host-supervisor.heartbeat`** — refreshed each supervisor tick; launch verbs read its age to
