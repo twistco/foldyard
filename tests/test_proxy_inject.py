@@ -90,6 +90,12 @@ class _Flow:
         self.response: _Resp | None = _Resp(status, content)
         self.metadata: dict = {}
         self.client_conn = types.SimpleNamespace(id="client-1", sni=sni)
+        self.killed = False
+
+    def kill(self) -> None:
+        # mitmproxy resets the request (its `check_killed`, right after the hook) and silently
+        # consumes whatever of its body is still to come.
+        self.killed = True
 
 
 @pytest.fixture
@@ -1203,6 +1209,74 @@ async def test_a_401_on_a_streamed_upload_is_handed_back_not_re_issued(injector,
     assert not flow.metadata.get("egress_proxy_retried")
     assert flow.response is not None and flow.response.status_code == 401
     assert _last_log(log)["status"] == 401
+
+
+# ── a request the proxy answers, whose body mitmproxy has already chosen to stream ──────────
+# `stream_large_bodies` marks a request with a declared length past the threshold for streaming
+# BEFORE `requestheaders`, and mitmproxy refuses to stream a request the addon answered: it
+# raised, left the stream waiting for headers, and crashed again on every DATA frame after it,
+# each traceback carrying the frame's bytes (52k crashes, 10 GB of supervisor log, 2026-12-14).
+# Buffering the body instead isn't an answer either: past the threshold mitmproxy switches to
+# streaming mid-body, with the same error. So the request is reset, and its row says why.
+
+
+def _upload(host: str, size: int = 64 << 20) -> _Flow:
+    flow = _Flow(host, method="PUT", path="/v1/xorbs/default/abc")
+    flow.response = None
+    flow.request.headers["content-length"] = str(size)
+    flow.request.stream = True  # mitmproxy's `stream_large_bodies`, decided before the hook
+    return flow
+
+
+async def test_a_refused_upload_mitmproxy_streams_is_reset_not_answered(walled, gh):
+    inj, _, log = walled
+    flow = _upload("evil.example.com")
+    await inj.requestheaders(flow)
+
+    assert flow.killed
+    assert not flow.request.stream
+    entry = _last_log(log)
+    assert entry["host"] == "evil.example.com" and entry["blocked"] is True
+    assert (entry["method"], entry["status"]) == ("PUT", 403)
+    assert any(
+        lvl == "info" and "reset" in msg and "evil.example.com" in msg for lvl, msg in gh.logs
+    ), gh.logs
+
+
+async def test_a_refused_request_with_a_body_mitmproxy_buffers_is_still_answered(walled):
+    # Below the threshold (or with no body) mitmproxy buffers: the readable 403 goes back.
+    inj, _, _ = walled
+    flow = _upload("evil.example.com", size=1024)
+    flow.request.stream = None
+    await inj.requestheaders(flow)
+
+    assert not flow.killed
+    assert flow.response is not None and flow.response.status_code == 403
+
+
+async def test_an_answer_the_response_hook_would_log_is_logged_when_its_upload_is_reset(
+    mint_failing,
+):
+    # A failed mint's 502 is logged by `response`, which a reset request never reaches: the row
+    # is written at the reset instead, so the egress log still shows the request and why.
+    flow = _upload("api.github.com")
+    flow.request.headers["Authorization"] = "token x"
+    await mint_failing.inj.requestheaders(flow)
+
+    assert flow.killed
+    entry = _last_log(mint_failing.log)
+    assert entry["host"] == "api.github.com" and entry["status"] == 502
+    assert entry["mint_failed"] is True
+
+
+async def test_an_upload_that_leaves_is_streamed_untouched(injector):
+    # The common case: the proxy didn't answer, so mitmproxy streams it upstream as it chose.
+    inj, _ = injector
+    flow = _upload("api.github.com")
+    await inj.requestheaders(flow)
+
+    assert not flow.killed
+    assert flow.response is None and flow.request.stream is True
 
 
 # ── responses are relayed as they arrive, except the ones the addon reads ─────────────────

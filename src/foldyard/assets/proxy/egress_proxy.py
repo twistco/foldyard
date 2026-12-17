@@ -2949,6 +2949,9 @@ class Injector:
         streaming decision included, which it reads after the hook — so nothing about the flow
         changes, and every other connection keeps moving meanwhile."""
         await self._on_request(flow)
+        if flow.response is not None and flow.request.stream:
+            self._reset_answered_stream(flow)
+            return
         if flow.metadata.get("egress_proxy_path_read") and flow.response is None:
             # A read has no body, but over HTTP/2 the headers can't promise that: a HEADERS frame
             # may leave its stream open for DATA with no content-length, and mitmproxy streams a
@@ -3144,6 +3147,33 @@ class Injector:
             return b""
 
         return drop
+
+    def _reset_answered_stream(self, flow: http.HTTPFlow) -> None:
+        """Reset a request the proxy answered whose body mitmproxy has already chosen to stream.
+
+        ``stream_large_bodies`` marks a request whose declared length is past the threshold for
+        streaming BEFORE ``requestheaders`` runs, and mitmproxy can't stream a request that has an
+        answer: it raised ("Can't set a response and enable streaming at the same time"), left the
+        stream waiting for headers, and crashed again on every DATA frame after it, each traceback
+        carrying the frame's bytes (10 GB of supervisor log from one refused upload, 2026-12-14).
+        Buffering the body instead fails the same way once it passes the threshold. So the answer
+        can't reach the client: the request is reset (mitmproxy then silently drops the rest of
+        its body), and the egress log keeps the row the answer would have left.
+
+        A body of unknown length (chunked, or HTTP/2 without a content-length) that the proxy
+        answers is buffered, and can still cross the threshold mid-body; nothing in a hook can see
+        that coming, so the supervisor log's line cap and rotation are what bound it."""
+        flow.request.stream = False
+        if not (
+            flow.metadata.get("egress_proxy_blocked") or flow.metadata.get("egress_proxy_held")
+        ):
+            self._log_flow(flow)  # `response`, which logs the rest, never fires for a reset
+        ctx.log.info(
+            f"egress_proxy: reset a {flow.request.method} to {_destination(flow.request)} the "
+            f"proxy answered ({flow.response.status_code}): its body is too large to buffer, and "
+            "mitmproxy can't stream a request it doesn't send. The egress log has its row."
+        )
+        flow.kill()
 
     def _owe_nothing(self, flow: http.HTTPFlow) -> None:
         """A request refused inside a tunnel the proxy answered has logged its own row, which

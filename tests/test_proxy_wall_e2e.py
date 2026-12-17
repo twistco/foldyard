@@ -185,6 +185,129 @@ def test_tls_to_the_answered_tunnel_completes_without_an_upstream(wall):
     assert counter.accepted == 0, proxy.mitm_log.read_text()
 
 
+# ── an upload too large to buffer, to a host the wall refuses ─────────────────────────────────
+# mitmproxy marks a request whose declared length is past `stream_large_bodies` for streaming
+# BEFORE the addon's `requestheaders` hook runs, and refuses to stream a request the addon then
+# answers ("Can't set a response and enable streaming at the same time"). The stream is left
+# waiting for headers, so every DATA frame after it crashed again, each traceback carrying the
+# frame's bytes: 52k crashes, 10 GB of supervisor log, from one upload the wall refused
+# (2026-12-14). Needs no listener: a refused host is never dialled.
+
+UNREACHABLE = "refused.invalid"
+BIG = 4 << 20  # past the plugin's stream_large_bodies=1m
+
+
+@pytest.fixture
+def walled_proxy(tmp_path):
+    allow = tmp_path / "allow-effective.json"
+    rig = tmp_path / "rig"
+    rig.mkdir()
+    with _running_proxy(
+        rig,
+        "import json; print(json.dumps({'value': 'token FAKE', 'ttl': 3600}))\n",
+        env={"DEFAULT_DENY": "1", "ALLOW_FILE": str(allow)},
+    ) as proxy:
+        allow.write_text(json.dumps({"default_deny": True, "allow": [f"{HOST}:{proxy.uport}"]}))
+        yield proxy
+
+
+def _tunnel(proxy, alpn: str) -> ssl.SSLSocket:
+    ctx = ssl.create_default_context(cafile=str(proxy.ca))
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.set_alpn_protocols([alpn])
+    raw = socket.create_connection((HOST, proxy.pport), timeout=10)
+    raw.sendall(f"CONNECT {UNREACHABLE}:443 HTTP/1.1\r\nHost: {UNREACHABLE}:443\r\n\r\n".encode())
+    assert raw.recv(4096).startswith(b"HTTP/1.1 200")
+    tls = ctx.wrap_socket(raw, server_hostname=UNREACHABLE)
+    assert tls.selected_alpn_protocol() == alpn
+    return tls
+
+
+def _upload_http1(proxy) -> str:
+    """POST ``BIG`` bytes with their length declared; how the connection ended."""
+    with _tunnel(proxy, "http/1.1") as tls:
+        tls.settimeout(3)
+        head = f"POST /upload HTTP/1.1\r\nHost: {UNREACHABLE}\r\nContent-Length: {BIG}\r\n\r\n"
+        try:
+            tls.sendall(head.encode())
+            tls.sendall(b"x" * BIG)
+            reply = tls.recv(4096)
+        except TimeoutError:
+            return "hung"
+        except OSError:
+            return "reset"
+        return "reset" if not reply else reply.split(b"\r\n", 1)[0].decode()
+
+
+def _upload_http2(proxy) -> str:
+    """The same upload on an HTTP/2 stream, as the incident's client sent it."""
+    import h2.config
+    import h2.connection
+    import h2.events
+
+    with _tunnel(proxy, "h2") as tls:
+        tls.settimeout(10)
+        conn = h2.connection.H2Connection(h2.config.H2Configuration(client_side=True))
+        conn.initiate_connection()
+        conn.send_headers(
+            1,
+            [
+                (":method", "POST"),
+                (":path", "/upload"),
+                (":scheme", "https"),
+                (":authority", UNREACHABLE),
+                ("content-length", str(BIG)),
+            ],
+        )
+        tls.sendall(conn.data_to_send())
+        body = b"x" * BIG
+        try:
+            while True:
+                window = min(conn.local_flow_control_window(1), conn.max_outbound_frame_size)
+                if body and window > 0:
+                    conn.send_data(1, body[:window], end_stream=len(body) <= window)
+                    body = body[window:]
+                    tls.sendall(conn.data_to_send())
+                    continue
+                data = tls.recv(65535)
+                if not data:
+                    return "reset"
+                for event in conn.receive_data(data):
+                    if isinstance(event, h2.events.StreamReset):
+                        return "reset"
+                    if isinstance(event, h2.events.ResponseReceived):
+                        return f"HTTP/2 {dict(event.headers)[b':status'].decode()}"
+                tls.sendall(conn.data_to_send())
+        except TimeoutError:
+            return "hung"
+        except OSError:
+            return "reset"
+
+
+# How the client sees the reset. Over HTTP/2 the stream is reset. Over HTTP/1.1 inside a CONNECT
+# tunnel, mitmproxy logs "Connection killed" but neither closes the client's socket nor reads it
+# any further, so the upload stalls until the client's own timeout: mitmproxy's behaviour, and no
+# worse than the crash loop (which stalled it too). What matters on both is below the outcome.
+@pytest.mark.parametrize(
+    ("upload", "outcome"),
+    [(_upload_http1, {"reset", "hung"}), (_upload_http2, {"reset"})],
+    ids=["http1", "h2"],
+)
+def test_a_refused_upload_too_large_to_buffer_is_reset_not_crashed_on(
+    walled_proxy, upload, outcome
+):
+    proxy = walled_proxy
+    ended = upload(proxy)
+    _wait(lambda: _rows_for(proxy, UNREACHABLE), 5, "the blocked row", proxy.mitm_log.read_text())
+    _settle()
+    log = proxy.mitm_log.read_text()
+    assert "has crashed" not in log, log[-4000:]
+    assert "reset a POST to refused.invalid" in log, log[-4000:]
+    (row,) = _rows_for(proxy, UNREACHABLE)
+    assert (row["method"], row["path"], row["status"]) == ("POST", "/upload", 403)
+    assert ended in outcome, log[-4000:]
+
+
 # ── path grants on the wire ───────────────────────────────────────────────────────────────────
 # A host granted only for paths has its CONNECT answered like a refused one, so the unit tier
 # can't see the part that matters: that mitmproxy then dials it for the ClientHello (the eager
