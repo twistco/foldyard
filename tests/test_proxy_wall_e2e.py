@@ -191,7 +191,11 @@ def test_tls_to_the_answered_tunnel_completes_without_an_upstream(wall):
 # answers ("Can't set a response and enable streaming at the same time"). The stream is left
 # waiting for headers, so every DATA frame after it crashed again, each traceback carrying the
 # frame's bytes: 52k crashes, 10 GB of supervisor log, from one upload the wall refused
-# (2026-12-14). Needs no listener: a refused host is never dialled.
+# (2026-12-14). A body of unknown length reached the same error once its buffer passed the
+# threshold. The addon patches that one method so the refusal is sent and the rest of the body
+# dropped (egress_proxy._answer_streamed_requests); these tests are what notice when a mitmproxy
+# release changes it (mitmproxy/mitmproxy#8714). Needs no listener: a refused host is never
+# dialled.
 
 UNREACHABLE = "refused.invalid"
 BIG = 4 << 20  # past the plugin's stream_large_bodies=1m
@@ -239,8 +243,9 @@ def _upload_http1(proxy) -> str:
         return "reset" if not reply else reply.split(b"\r\n", 1)[0].decode()
 
 
-def _upload_http2(proxy) -> str:
-    """The same upload on an HTTP/2 stream, as the incident's client sent it."""
+def _upload_http2(proxy, *, declared: bool = True) -> str:
+    """The same upload on an HTTP/2 stream, as the incident's client sent it; ``declared=False``
+    leaves out its content-length, so mitmproxy only learns it is large part-way through."""
     import h2.config
     import h2.connection
     import h2.events
@@ -256,7 +261,7 @@ def _upload_http2(proxy) -> str:
                 (":path", "/upload"),
                 (":scheme", "https"),
                 (":authority", UNREACHABLE),
-                ("content-length", str(BIG)),
+                *([("content-length", str(BIG))] if declared else []),
             ],
         )
         tls.sendall(conn.data_to_send())
@@ -284,28 +289,21 @@ def _upload_http2(proxy) -> str:
             return "reset"
 
 
-# How the client sees the reset. Over HTTP/2 the stream is reset. Over HTTP/1.1 inside a CONNECT
-# tunnel, mitmproxy logs "Connection killed" but neither closes the client's socket nor reads it
-# any further, so the upload stalls until the client's own timeout: mitmproxy's behaviour, and no
-# worse than the crash loop (which stalled it too). What matters on both is below the outcome.
 @pytest.mark.parametrize(
-    ("upload", "outcome"),
-    [(_upload_http1, {"reset", "hung"}), (_upload_http2, {"reset"})],
-    ids=["http1", "h2"],
+    "upload",
+    [_upload_http1, _upload_http2, lambda proxy: _upload_http2(proxy, declared=False)],
+    ids=["http1", "h2", "h2-no-length"],
 )
-def test_a_refused_upload_too_large_to_buffer_is_reset_not_crashed_on(
-    walled_proxy, upload, outcome
-):
+def test_a_refused_upload_too_large_to_buffer_gets_its_refusal(walled_proxy, upload):
     proxy = walled_proxy
     ended = upload(proxy)
     _wait(lambda: _rows_for(proxy, UNREACHABLE), 5, "the blocked row", proxy.mitm_log.read_text())
     _settle()
     log = proxy.mitm_log.read_text()
     assert "has crashed" not in log, log[-4000:]
-    assert "reset a POST to refused.invalid" in log, log[-4000:]
+    assert ended in ("HTTP/1.1 403 Forbidden", "HTTP/2 403"), (ended, log[-4000:])
     (row,) = _rows_for(proxy, UNREACHABLE)
     assert (row["method"], row["path"], row["status"]) == ("POST", "/upload", 403)
-    assert ended in outcome, log[-4000:]
 
 
 # ── path grants on the wire ───────────────────────────────────────────────────────────────────
