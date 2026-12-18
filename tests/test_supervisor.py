@@ -1019,6 +1019,30 @@ def test_a_log_that_cant_be_reopened_after_rotating_keeps_logging_once_it_can(
     assert (tmp_path / "host-supervisor.log").read_bytes() == b"reopens\nafter\n"
 
 
+def test_a_rotation_whose_reopen_fails_still_prunes_the_backups(monkeypatch, tmp_path):
+    # Pruning doesn't need the new file: a reopen that keeps failing mustn't let backups pile up.
+    log = _rotating(monkeypatch, tmp_path, backups=2)
+    stamps = iter(["20261201T000000Z", "20261202T000000Z", "20261203T000000Z"])
+    monkeypatch.setattr(supervisor, "_rotation_stamp", lambda: next(stamps))
+    log.write(b"a" * 120 + b"\n")
+    log.write(b"b" * 120 + b"\n")
+    real_open = open
+    failures = iter([OSError(28, "No space left on device")])
+
+    def flaky_open(*args, **kwargs):
+        error = next(failures, None)
+        if error is not None:
+            raise error
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(supervisor, "open", flaky_open, raising=False)
+    log.write(b"c" * 120 + b"\n")  # the third rotation; its reopen fails
+    assert [p.name for p in _backups(tmp_path)] == [
+        "host-supervisor.20261202T000000Z.log",
+        "host-supervisor.20261203T000000Z.log",
+    ]
+
+
 def test_rotation_keeps_the_newest_backups_and_only_prunes_its_own(monkeypatch, tmp_path):
     log = _rotating(monkeypatch, tmp_path, backups=2)
     mine = tmp_path / "host-supervisor.trimmed-20261217.log"  # an operator's own copy

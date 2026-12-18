@@ -162,6 +162,16 @@ class _RotatingLog:
         if backup.exists():
             return  # a second rotation within the second: the next write tries again
         os.replace(path, backup)
+        # Pruned before the reopen, which needs nothing from it: a reopen that keeps failing
+        # mustn't let the backups pile up.
+        ours = [
+            p
+            for p in config.rotated_logs(path)
+            if _BACKUP_STAMP.fullmatch(p.name[len(path.stem) + 1 : -len(path.suffix) or None])
+        ]
+        for stale in ours[: max(0, len(ours) - LOG_BACKUPS)]:
+            with contextlib.suppress(OSError):
+                stale.unlink()
         old, self._file = self._file, None  # if the reopen fails, the next write tries again
         if old is not None:
             old.close()
@@ -169,14 +179,6 @@ class _RotatingLog:
         self._file.write(
             _LogLines().feed(f"[host] log rotated: earlier lines are in {backup.name}\n".encode())
         )
-        ours = [
-            p
-            for p in config.rotated_logs(path)
-            if _BACKUP_STAMP.fullmatch(p.name[len(path.stem) + 1 : -len(path.suffix) or None])
-        ]
-        for old in ours[: max(0, len(ours) - LOG_BACKUPS)]:
-            with contextlib.suppress(OSError):
-                old.unlink()
 
 
 def tee_stdio_to_logfile() -> None:
