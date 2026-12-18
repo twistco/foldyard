@@ -93,6 +93,10 @@ Start at [AGENTS.md](../AGENTS.md), the map for people and agents alike.
 - [fleet-scope.md](./fleet-scope.md) — the agent control plane: what `fy agent` is as a first
   version, and the next phase (a hosted control plane, interaction, sizing).
 
+- [git-guard-scope.md](./git-guard-scope.md) — keeping the box out of what your git runs: a
+  read-only guard, spiked and set aside, what's left of it, and `fy share` for another repository
+  (proposed).
+
 - [lima-backend-scope.md](./lima-backend-scope.md) — the VM-backend contract (lima and podman) and
   the tricky parts of the Lima backend.
 
