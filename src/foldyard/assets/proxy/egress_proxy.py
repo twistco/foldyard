@@ -235,8 +235,83 @@ class _DropStreamingNotice(logging.Filter):
 
 
 logging.getLogger("mitmproxy.proxy.server").addFilter(_DropConnectChatter())
+
 logging.getLogger("mitmproxy.proxy.server").addFilter(_DropWebsocketPingPong())
 logging.getLogger("mitmproxy.proxy.server").addFilter(_DropStreamingNotice())
+
+
+# What mitmproxy's `HttpStream.start_request_stream` raises when asked to stream a request an addon
+# has answered: the shape `_answer_streamed_requests` patches, and only that.
+_STREAMED_ANSWER_ERROR = "Can't set a response and enable streaming at the same time"
+
+
+def _answer_streamed_requests(layers=None) -> str | None:
+    """Make mitmproxy send the proxy's own answer to a request whose body it chose to stream.
+
+    ``stream_large_bodies`` marks a request whose declared length is past the threshold for
+    streaming before ``requestheaders`` runs, and a body of unknown length once its buffer passes
+    it. Either way mitmproxy then calls ``HttpStream.start_request_stream``, which raises if the
+    flow has a response: the refusal never reached the client, the stream was left waiting for
+    headers, and every chunk after it crashed again with its bytes in the traceback (10 GB of
+    supervisor log from one refused upload, 2026-12-14). No hook can avoid it, so this wraps that
+    one method: with a response set, it sends the response as mitmproxy does for one an addon set
+    on a buffered request, and finishes the flow at once, so the response ends (END_STREAM over
+    HTTP/2) without waiting for the upload. That drops the stream; mitmproxy ignores what arrives
+    for a dropped stream, and what still reaches this one directly is dropped here.
+
+    Patched only when the method still raises that error, so a mitmproxy that changed it is left
+    alone (and the addon resets such a request instead, :meth:`Injector._reset_answered_stream`).
+    Returns None once patched, else why not. ``tests/test_proxy_wall_e2e.py`` is what notices a
+    mitmproxy release that changed it. Reported upstream as mitmproxy/mitmproxy#8714: remove this
+    once a release answers such a request itself."""
+    try:
+        if layers is None:
+            from mitmproxy.proxy.layers import (
+                http as layers,  # pyright: ignore[reportMissingImports]
+            )
+        stream_cls = layers.HttpStream
+        original = stream_cls.start_request_stream
+        if getattr(original, "_egress_proxy", False):
+            return None
+        for name in ("send_response", "check_killed", "flow_done", "state_done"):
+            getattr(stream_cls, name)
+        headers_hook = layers.HttpResponseHeadersHook
+        import inspect
+
+        if _STREAMED_ANSWER_ERROR not in inspect.getsource(original):
+            return "mitmproxy's start_request_stream has changed"
+    except Exception as e:  # anything: the proxy must load whatever mitmproxy it runs on
+        return f"mitmproxy's HTTP layer isn't the one this addon patches ({type(e).__name__}: {e})"
+
+    def answer(stream):
+        stream.flow.request.stream = False
+        stream.request_body_buf.clear()
+
+        def state_drop_request_body(event):
+            yield from ()
+
+        stream.client_state = state_drop_request_body
+        stream.flow.response.timestamp_start = time.time()
+        yield headers_hook(stream.flow)
+        if (yield from stream.check_killed(True)):
+            return
+        yield from stream.send_response()
+        if stream.client_state is state_drop_request_body:  # not killed in the `response` hook
+            yield from stream.flow_done()
+
+    def start_request_stream(self):
+        if self.flow.response:
+            return (yield from answer(self))
+        return (yield from original(self))
+
+    start_request_stream._egress_proxy = True  # pyright: ignore[reportFunctionMemberAccess]
+    stream_cls.start_request_stream = start_request_stream
+    return None
+
+
+# None once mitmproxy answers a streamed request the proxy answered; else why it doesn't, logged
+# at `running` (as a warning: an ERROR at startup makes mitmproxy exit).
+_STREAMED_ANSWER_MISSING = _answer_streamed_requests()
 
 
 class _DropRefusedDial(logging.Filter):
@@ -2296,6 +2371,11 @@ class Injector:
         ERROR here makes mitmproxy exit, see ``token``). Handles kept on ``self`` so tests can
         join."""
         self._running = True
+        if _STREAMED_ANSWER_MISSING:
+            ctx.log.warn(
+                f"egress_proxy: {_STREAMED_ANSWER_MISSING}, so a request the proxy answers whose "
+                "body mitmproxy streams (past stream_large_bodies) is reset rather than answered"
+            )
         self._warm(list(self.rules))
         if self.live_path is not None:
             try:
@@ -2949,6 +3029,9 @@ class Injector:
         streaming decision included, which it reads after the hook — so nothing about the flow
         changes, and every other connection keeps moving meanwhile."""
         await self._on_request(flow)
+        if flow.response is not None and flow.request.stream and _STREAMED_ANSWER_MISSING:
+            self._reset_answered_stream(flow)
+            return
         if flow.metadata.get("egress_proxy_path_read") and flow.response is None:
             # A read has no body, but over HTTP/2 the headers can't promise that: a HEADERS frame
             # may leave its stream open for DATA with no content-length, and mitmproxy streams a
@@ -3144,6 +3227,32 @@ class Injector:
             return b""
 
         return drop
+
+    def _reset_answered_stream(self, flow: http.HTTPFlow) -> None:
+        """Reset a request the proxy answered whose body mitmproxy has already chosen to stream —
+        the fallback for a mitmproxy :func:`_answer_streamed_requests` couldn't patch.
+
+        ``stream_large_bodies`` marks a request whose declared length is past the threshold for
+        streaming BEFORE ``requestheaders`` runs, and that mitmproxy can't stream a request that
+        has an answer: it raised, left the stream waiting for headers, and crashed again on every
+        DATA frame after it. Buffering the body instead fails the same way once it passes the
+        threshold. So the answer can't reach the client: the request is reset (mitmproxy then
+        silently drops the rest of its body; over HTTP/1.1 in a tunnel it leaves the connection
+        open and unread), and the egress log keeps the row the answer would have left.
+
+        A body of unknown length the proxy answers is buffered, and can still cross the threshold
+        mid-body, where no hook sees it: there, the supervisor log's line cap is what bounds it."""
+        flow.request.stream = False
+        if not (
+            flow.metadata.get("egress_proxy_blocked") or flow.metadata.get("egress_proxy_held")
+        ):
+            self._log_flow(flow)  # `response`, which logs the rest, never fires for a reset
+        ctx.log.info(
+            f"egress_proxy: reset a {flow.request.method} to {_destination(flow.request)} the "
+            f"proxy answered ({flow.response.status_code}): its body is too large to buffer, and "
+            "mitmproxy can't stream a request it doesn't send. The egress log has its row."
+        )
+        flow.kill()
 
     def _owe_nothing(self, flow: http.HTTPFlow) -> None:
         """A request refused inside a tunnel the proxy answered has logged its own row, which

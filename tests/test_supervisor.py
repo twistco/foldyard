@@ -940,6 +940,135 @@ def test_stamp_log_lines_prefixes_complete_lines_and_holds_a_partial():
     )  # no newline → nothing emitted
 
 
+# The log is every child daemon's output too, so one runaway child could fill the disk: a mitmproxy
+# crash loop wrote 52k tracebacks, each repeating a ~190 KB body chunk, 10 GB in an hour
+# (2026-12-14). A line is cut past LOG_LINE_MAX, and the file rotates past LOG_MAX_BYTES.
+
+
+def _body(stamped: bytes) -> bytes:
+    return stamped.split(b" ", 1)[1]
+
+
+def test_a_line_past_the_cap_keeps_its_head_and_says_how_much_was_cut(monkeypatch):
+    monkeypatch.setattr(supervisor, "LOG_LINE_MAX", 16)
+    out, rest = supervisor._stamp_log_lines(b"short\n" + b"A" * 16 + b"B" * 84 + b"\nnext")
+    first, second = out.splitlines()
+    assert _body(first) == b"short"
+    assert _body(second) == "AAAAAAAAAAAAAAAA … [84 more bytes cut]".encode()
+    assert rest == b"next"
+
+
+def test_a_line_that_never_ends_is_held_only_up_to_the_cap(monkeypatch):
+    # The tee holds a line until its newline: one without an end mustn't grow the supervisor.
+    monkeypatch.setattr(supervisor, "LOG_LINE_MAX", 16)
+    lines = supervisor._LogLines()
+    for _ in range(1000):
+        assert lines.feed(b"x" * 4096) == b""
+    assert len(lines.held) == 16
+    (line,) = lines.feed(b"y\n").splitlines()
+    assert _body(line) == b"x" * 16 + f" … [{1000 * 4096 - 16 + 1} more bytes cut]".encode()
+    assert lines.held == b""
+
+
+def _rotating(monkeypatch, tmp_path, *, max_bytes: int = 100, backups: int = 2):
+    monkeypatch.setattr(supervisor, "LOG_MAX_BYTES", max_bytes)
+    monkeypatch.setattr(supervisor, "LOG_BACKUPS", backups)
+    return supervisor._RotatingLog(tmp_path / "host-supervisor.log")
+
+
+def _backups(tmp_path) -> list[Path]:
+    return sorted(tmp_path.glob("host-supervisor.2*Z.log"))
+
+
+def test_the_log_rotates_to_a_dated_backup_past_its_size(monkeypatch, tmp_path):
+    log = _rotating(monkeypatch, tmp_path)
+    log.write(b"a" * 60 + b"\n")
+    assert _backups(tmp_path) == []
+    log.write(b"b" * 60 + b"\n")  # past 100 bytes: what was written moves aside
+    (backup,) = _backups(tmp_path)
+    assert backup.read_bytes() == b"a" * 60 + b"\n" + b"b" * 60 + b"\n"
+    # The fresh file says where the earlier lines went, for whoever is reading it next.
+    (note,) = (tmp_path / "host-supervisor.log").read_text().splitlines()
+    assert f"earlier lines are in {backup.name}" in note
+    log.write(b"c\n")
+    assert (tmp_path / "host-supervisor.log").read_text().splitlines() == [note, "c"]
+
+
+def test_a_log_that_cant_be_reopened_after_rotating_keeps_logging_once_it_can(
+    monkeypatch, tmp_path
+):
+    # Disk full or out of file descriptors right after the move: the write that rotated must not
+    # leave a closed file behind, or the next one raises out of the pump thread, which then stops
+    # draining fd 1/2 and blocks the supervisor and mitmdump the moment the pipe fills.
+    log = _rotating(monkeypatch, tmp_path)
+    real_open = open
+    failures = iter([OSError(24, "Too many open files")])
+
+    def flaky_open(*args, **kwargs):
+        error = next(failures, None)
+        if error is not None:
+            raise error
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(supervisor, "open", flaky_open, raising=False)
+    log.write(b"a" * 120 + b"\n")  # rotates; the reopen fails
+    log.write(b"reopens\n")  # opens the file afresh
+    log.write(b"after\n")
+    (backup,) = _backups(tmp_path)
+    assert backup.read_bytes() == b"a" * 120 + b"\n"
+    assert (tmp_path / "host-supervisor.log").read_bytes() == b"reopens\nafter\n"
+
+
+def test_a_rotation_whose_reopen_fails_still_prunes_the_backups(monkeypatch, tmp_path):
+    # Pruning doesn't need the new file: a reopen that keeps failing mustn't let backups pile up.
+    log = _rotating(monkeypatch, tmp_path, backups=2)
+    stamps = iter(["20261201T000000Z", "20261202T000000Z", "20261203T000000Z"])
+    monkeypatch.setattr(supervisor, "_rotation_stamp", lambda: next(stamps))
+    log.write(b"a" * 120 + b"\n")
+    log.write(b"b" * 120 + b"\n")
+    real_open = open
+    failures = iter([OSError(28, "No space left on device")])
+
+    def flaky_open(*args, **kwargs):
+        error = next(failures, None)
+        if error is not None:
+            raise error
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(supervisor, "open", flaky_open, raising=False)
+    log.write(b"c" * 120 + b"\n")  # the third rotation; its reopen fails
+    assert [p.name for p in _backups(tmp_path)] == [
+        "host-supervisor.20261202T000000Z.log",
+        "host-supervisor.20261203T000000Z.log",
+    ]
+
+
+def test_rotation_keeps_the_newest_backups_and_only_prunes_its_own(monkeypatch, tmp_path):
+    log = _rotating(monkeypatch, tmp_path, backups=2)
+    mine = tmp_path / "host-supervisor.trimmed-20261217.log"  # an operator's own copy
+    mine.write_text("kept\n")
+    stamps = iter(["20261201T000000Z", "20261202T000000Z", "20261203T000000Z"])
+    monkeypatch.setattr(supervisor, "_rotation_stamp", lambda: next(stamps))
+    for _ in range(3):
+        log.write(b"z" * 120 + b"\n")
+    assert [p.name for p in _backups(tmp_path)] == [
+        "host-supervisor.20261202T000000Z.log",
+        "host-supervisor.20261203T000000Z.log",
+    ]
+    assert mine.read_text() == "kept\n"
+
+
+def test_a_rotation_that_would_overwrite_a_backup_waits(monkeypatch, tmp_path):
+    # Two rotations in one second would name the same backup: the second waits for the next.
+    log = _rotating(monkeypatch, tmp_path)
+    monkeypatch.setattr(supervisor, "_rotation_stamp", lambda: "20261201T000000Z")
+    log.write(b"a" * 120 + b"\n")
+    log.write(b"b" * 120 + b"\n")
+    (backup,) = _backups(tmp_path)
+    assert backup.read_bytes() == b"a" * 120 + b"\n"
+    assert (tmp_path / "host-supervisor.log").read_bytes().endswith(b"b" * 120 + b"\n")
+
+
 def test_load_host_env_refreshes_edits_but_keeps_ambient_overrides(monkeypatch, tmp_path):
     # host.env is re-read every reconcile tick, so a secret written AFTER the supervisor booted goes
     # live without a restart — the fix for "the token's in host.env but the daemon still nags it's
@@ -2563,6 +2692,26 @@ def test_logs_follow_writes_what_arrives_inert(monkeypatch, tmp_path, capsys):
     assert supervisor.logs(follow=True) == 0
     out = capsys.readouterr().out
     assert "red\tb" in out and not _CONTROLS & set(out)
+
+
+def test_logs_follow_carries_on_into_the_file_a_rotation_starts(monkeypatch, tmp_path, capsys):
+    _, _, log = _verbs(monkeypatch, tmp_path)
+    log.write_text("first\n")
+    naps: list[float] = []
+
+    def nap(seconds: float) -> None:
+        naps.append(seconds)
+        if len(naps) == 1:
+            with log.open("a") as f:
+                f.write("last before\n")
+            log.rename(tmp_path / "host-supervisor.20261201T000000Z.log")
+            log.write_text("after\n")
+        elif len(naps) > 3:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(supervisor.time, "sleep", nap)
+    assert supervisor.logs(follow=True) == 0
+    assert capsys.readouterr().out == "first\nlast before\nafter\n"
 
 
 def test_logs_without_a_log_says_so(monkeypatch, tmp_path, capsys):

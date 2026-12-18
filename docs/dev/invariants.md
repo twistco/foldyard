@@ -70,6 +70,15 @@ tree edit is inert until adopted. Two rules follow when you touch this area:
   only the connections it no longer allows, through mitmproxy internals pinned by
   `tests/test_proxy_reload_e2e.py`
   ([ADR-0030](../adrs/0030-the-proxy-reloads-instead-of-restarting.md)).
+- **The addon patches one mitmproxy method, `HttpStream.start_request_stream`,** so a request the
+  proxy answers (a refusal, a held or failed credential) whose body mitmproxy chose to stream gets
+  that answer, and the rest of its body is dropped. Unpatched, mitmproxy raises there and then
+  crashes on every chunk that follows, each traceback carrying the chunk's bytes (10 GB of
+  supervisor log from one refused upload). It patches only while the method still raises that error,
+  so a release that changed it is left alone and the addon resets such requests instead, saying so
+  at startup. `tests/test_proxy_wall_e2e.py` expects the answer on the wire, so it is what notices
+  such a release. Remove the patch once mitmproxy answers these requests itself
+  ([mitmproxy#8714](https://github.com/mitmproxy/mitmproxy/issues/8714)).
 - **A failing minter must never log at ERROR during proxy STARTUP** — mitmproxy's `ErrorCheck` addon
   exits the process ("Error logged during startup, exiting…") on any ERROR logged while starting,
   and the supervisor respawns it, so one rule whose host.env secret is missing crash-loops the proxy
