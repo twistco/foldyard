@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -668,7 +669,11 @@ def _wide_listing(names: list[str]) -> projects.Listing:
 
 def _table(out: str) -> list[str]:
     section = out[out.index("Features ") :].splitlines()
-    return section[1 : section.index("  0.15.0") if "  0.15.0" in section else None]
+    # The project-name header, up to the first release group (`  0.15.0`) below it.
+    end = next(
+        (i for i, line in enumerate(section) if re.fullmatch(r"  \d+\.\d+\.\d+", line)), None
+    )
+    return section[1:end]
 
 
 NAMES = ["danieldemmel.me-next", "immich-smart-metadata", "ab"]
