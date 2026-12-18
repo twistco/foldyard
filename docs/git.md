@@ -157,9 +157,11 @@ computer runs code the box can edit only if you turn it on there yourself
 and doesn't conflict; a different value in `.git/config` wins, and `fy box up` says so.
 
 Lefthook installs into `.git/hooks` by default, which git on your computer runs as well. It doesn't
-need this setting. In the box, foldyard runs every repo hook with `LEFTHOOK_NO_AUTO_INSTALL=1`, so a
-lefthook release that has the variable (evilmartians/lefthook#1592, merged after 2.2.2 and not yet
-released) doesn't re-sync its hooks from inside one.
+need this setting. In the box, foldyard runs every repo hook with `LEFTHOOK_NO_AUTO_INSTALL=1`, so
+lefthook 2.2.3 or later (evilmartians/lefthook#1592) doesn't re-sync its hooks from inside one. An
+older lefthook ignores the variable: after `lefthook.yml` changes, a hook in the box rewrites the
+shared `.git/hooks` with the box's path to lefthook. Upgrade it, or run `lefthook install` on your
+computer after.
 
 Filter drivers can't be switched off like that, and a checkout runs them: `.git/config` can name a
 command for each file `.gitattributes` routes through it (Git LFS's smudge filter is one; a box
