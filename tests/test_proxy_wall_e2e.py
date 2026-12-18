@@ -243,9 +243,11 @@ def _upload_http1(proxy) -> str:
         return "reset" if not reply else reply.split(b"\r\n", 1)[0].decode()
 
 
-def _upload_http2(proxy, *, declared: bool = True) -> str:
-    """The same upload on an HTTP/2 stream, as the incident's client sent it; ``declared=False``
-    leaves out its content-length, so mitmproxy only learns it is large part-way through."""
+def _upload_http2(proxy, *, declared: bool = True, stop_after: int | None = None) -> str:
+    """The same upload on an HTTP/2 stream, as the incident's client sent it; how its response
+    ended. ``declared=False`` leaves out its content-length, so mitmproxy only learns it is large
+    part-way through; ``stop_after`` stops sending after that many bytes, as a client does that
+    waits for the answer before sending the rest."""
     import h2.config
     import h2.connection
     import h2.events
@@ -265,34 +267,43 @@ def _upload_http2(proxy, *, declared: bool = True) -> str:
             ],
         )
         tls.sendall(conn.data_to_send())
-        body = b"x" * BIG
+        body, sent, status = b"x" * BIG, 0, None
         try:
             while True:
                 window = min(conn.local_flow_control_window(1), conn.max_outbound_frame_size)
-                if body and window > 0:
+                if body and window > 0 and (stop_after is None or sent < stop_after):
                     conn.send_data(1, body[:window], end_stream=len(body) <= window)
-                    body = body[window:]
+                    body, sent = body[window:], sent + window
                     tls.sendall(conn.data_to_send())
                     continue
                 data = tls.recv(65535)
                 if not data:
                     return "reset"
                 for event in conn.receive_data(data):
-                    if isinstance(event, h2.events.StreamReset):
-                        return "reset"
                     if isinstance(event, h2.events.ResponseReceived):
-                        return f"HTTP/2 {dict(event.headers)[b':status'].decode()}"
+                        status = dict(event.headers)[b":status"].decode()
+                    elif isinstance(event, h2.events.StreamEnded):
+                        return f"HTTP/2 {status}"
+                    elif isinstance(event, h2.events.StreamReset):
+                        return "reset"
                 tls.sendall(conn.data_to_send())
         except TimeoutError:
-            return "hung"
+            return f"hung (status {status})"
         except OSError:
             return "reset"
 
 
 @pytest.mark.parametrize(
     "upload",
-    [_upload_http1, _upload_http2, lambda proxy: _upload_http2(proxy, declared=False)],
-    ids=["http1", "h2", "h2-no-length"],
+    [
+        _upload_http1,
+        _upload_http2,
+        lambda proxy: _upload_http2(proxy, declared=False),
+        # A client that waits for the answer before sending the rest gets all of it at once.
+        lambda proxy: _upload_http2(proxy, stop_after=2 << 20),
+        lambda proxy: _upload_http2(proxy, declared=False, stop_after=2 << 20),
+    ],
+    ids=["http1", "h2", "h2-no-length", "h2-waits", "h2-no-length-waits"],
 )
 def test_a_refused_upload_too_large_to_buffer_gets_its_refusal(walled_proxy, upload):
     proxy = walled_proxy

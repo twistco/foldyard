@@ -994,6 +994,31 @@ def test_the_log_rotates_to_a_dated_backup_past_its_size(monkeypatch, tmp_path):
     assert (tmp_path / "host-supervisor.log").read_text().splitlines() == [note, "c"]
 
 
+def test_a_log_that_cant_be_reopened_after_rotating_keeps_logging_once_it_can(
+    monkeypatch, tmp_path
+):
+    # Disk full or out of file descriptors right after the move: the write that rotated must not
+    # leave a closed file behind, or the next one raises out of the pump thread, which then stops
+    # draining fd 1/2 and blocks the supervisor and mitmdump the moment the pipe fills.
+    log = _rotating(monkeypatch, tmp_path)
+    real_open = open
+    failures = iter([OSError(24, "Too many open files")])
+
+    def flaky_open(*args, **kwargs):
+        error = next(failures, None)
+        if error is not None:
+            raise error
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(supervisor, "open", flaky_open, raising=False)
+    log.write(b"a" * 120 + b"\n")  # rotates; the reopen fails
+    log.write(b"reopens\n")  # opens the file afresh
+    log.write(b"after\n")
+    (backup,) = _backups(tmp_path)
+    assert backup.read_bytes() == b"a" * 120 + b"\n"
+    assert (tmp_path / "host-supervisor.log").read_bytes() == b"reopens\nafter\n"
+
+
 def test_rotation_keeps_the_newest_backups_and_only_prunes_its_own(monkeypatch, tmp_path):
     log = _rotating(monkeypatch, tmp_path, backups=2)
     mine = tmp_path / "host-supervisor.trimmed-20261217.log"  # an operator's own copy

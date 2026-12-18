@@ -236,13 +236,16 @@ class _DropStreamingNotice(logging.Filter):
 
 logging.getLogger("mitmproxy.proxy.server").addFilter(_DropConnectChatter())
 
+logging.getLogger("mitmproxy.proxy.server").addFilter(_DropWebsocketPingPong())
+logging.getLogger("mitmproxy.proxy.server").addFilter(_DropStreamingNotice())
+
 
 # What mitmproxy's `HttpStream.start_request_stream` raises when asked to stream a request an addon
 # has answered: the shape `_answer_streamed_requests` patches, and only that.
 _STREAMED_ANSWER_ERROR = "Can't set a response and enable streaming at the same time"
 
 
-def _answer_streamed_requests(layers=None, events=None) -> str | None:
+def _answer_streamed_requests(layers=None) -> str | None:
     """Make mitmproxy send the proxy's own answer to a request whose body it chose to stream.
 
     ``stream_large_bodies`` marks a request whose declared length is past the threshold for
@@ -252,7 +255,9 @@ def _answer_streamed_requests(layers=None, events=None) -> str | None:
     headers, and every chunk after it crashed again with its bytes in the traceback (10 GB of
     supervisor log from one refused upload, 2026-12-14). No hook can avoid it, so this wraps that
     one method: with a response set, it sends the response as mitmproxy does for one an addon set
-    on a buffered request, then drops the rest of the body and finishes the flow when it ends.
+    on a buffered request, and finishes the flow at once, so the response ends (END_STREAM over
+    HTTP/2) without waiting for the upload. That drops the stream; mitmproxy ignores what arrives
+    for a dropped stream, and what still reaches this one directly is dropped here.
 
     Patched only when the method still raises that error, so a mitmproxy that changed it is left
     alone (and the addon resets such a request instead, :meth:`Injector._reset_answered_stream`).
@@ -264,17 +269,13 @@ def _answer_streamed_requests(layers=None, events=None) -> str | None:
             from mitmproxy.proxy.layers import (
                 http as layers,  # pyright: ignore[reportMissingImports]
             )
-        if events is None:
-            from mitmproxy.proxy.layers.http import (  # pyright: ignore[reportMissingImports]
-                _events as events,
-            )
         stream_cls = layers.HttpStream
         original = stream_cls.start_request_stream
         if getattr(original, "_egress_proxy", False):
             return None
         for name in ("send_response", "check_killed", "flow_done", "state_done"):
             getattr(stream_cls, name)
-        headers_hook, end = layers.HttpResponseHeadersHook, events.RequestEndOfMessage
+        headers_hook = layers.HttpResponseHeadersHook
         import inspect
 
         if _STREAMED_ANSWER_ERROR not in inspect.getsource(original):
@@ -285,15 +286,8 @@ def _answer_streamed_requests(layers=None, events=None) -> str | None:
     def answer(stream):
         stream.flow.request.stream = False
         stream.request_body_buf.clear()
-        answered = False
 
         def state_drop_request_body(event):
-            # Nothing goes upstream: the caller's "wait for the response" is already over.
-            stream.server_state = stream.state_done
-            if isinstance(event, end):
-                stream.client_state = stream.state_done
-                if answered:
-                    yield from stream.flow_done()
             yield from ()
 
         stream.client_state = state_drop_request_body
@@ -302,7 +296,8 @@ def _answer_streamed_requests(layers=None, events=None) -> str | None:
         if (yield from stream.check_killed(True)):
             return
         yield from stream.send_response()
-        answered = True
+        if stream.client_state is state_drop_request_body:  # not killed in the `response` hook
+            yield from stream.flow_done()
 
     def start_request_stream(self):
         if self.flow.response:
@@ -317,8 +312,6 @@ def _answer_streamed_requests(layers=None, events=None) -> str | None:
 # None once mitmproxy answers a streamed request the proxy answered; else why it doesn't, logged
 # at `running` (as a warning: an ERROR at startup makes mitmproxy exit).
 _STREAMED_ANSWER_MISSING = _answer_streamed_requests()
-logging.getLogger("mitmproxy.proxy.server").addFilter(_DropWebsocketPingPong())
-logging.getLogger("mitmproxy.proxy.server").addFilter(_DropStreamingNotice())
 
 
 class _DropRefusedDial(logging.Filter):

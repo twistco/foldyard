@@ -46,6 +46,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from shutil import which
+from typing import BinaryIO
 
 from . import (
     allowlist,
@@ -136,18 +137,23 @@ class _RotatingLog:
     :data:`LOG_MAX_BYTES`, with the oldest of those pruned to :data:`LOG_BACKUPS`. Only files named
     that way are pruned: an operator's own copy beside it stays. Other processes' lines
     (:func:`append_log`) open the file by name, so one racing a rotation lands in the backup.
-    Every failure is swallowed: logging must never stop the supervisor."""
+    Every failure is swallowed: logging must never stop the supervisor. An exception out of
+    :meth:`write` would end the pump thread, and with nothing draining fd 1/2 the supervisor and
+    mitmdump would block as soon as the pipe filled."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
-        self._file = open(path, "ab", buffering=0)
+        # Lives as long as the pump. None after a reopen failed: the next write opens it afresh.
+        self._file: BinaryIO | None = open(path, "ab", buffering=0)
 
     def write(self, data: bytes) -> None:
         try:
+            if self._file is None:
+                self._file = open(self.path, "ab", buffering=0)
             self._file.write(data)
             if os.fstat(self._file.fileno()).st_size > LOG_MAX_BYTES:
                 self._rotate()
-        except OSError:
+        except Exception:  # anything: see the class docstring
             pass
 
     def _rotate(self) -> None:
@@ -156,7 +162,9 @@ class _RotatingLog:
         if backup.exists():
             return  # a second rotation within the second: the next write tries again
         os.replace(path, backup)
-        self._file.close()
+        old, self._file = self._file, None  # if the reopen fails, the next write tries again
+        if old is not None:
+            old.close()
         self._file = open(path, "ab", buffering=0)
         self._file.write(
             _LogLines().feed(f"[host] log rotated: earlier lines are in {backup.name}\n".encode())

@@ -1240,9 +1240,12 @@ async def test_a_refused_upload_mitmproxy_streams_is_reset_not_answered(walled, 
     entry = _last_log(log)
     assert entry["host"] == "evil.example.com" and entry["blocked"] is True
     assert (entry["method"], entry["status"]) == ("PUT", 403)
-    assert any(
-        lvl == "info" and "reset" in msg and "evil.example.com" in msg for lvl, msg in gh.logs
-    ), gh.logs
+    assert (
+        "info",
+        "egress_proxy: reset a PUT to evil.example.com the proxy answered (403): its body is too "
+        "large to buffer, and mitmproxy can't stream a request it doesn't send. The egress log has "
+        "its row.",
+    ) in gh.logs
 
 
 async def test_a_refused_request_with_a_body_mitmproxy_buffers_is_still_answered(walled):
@@ -1303,7 +1306,7 @@ def test_a_mitmproxy_the_patch_cant_apply_to_is_reported_at_start(walled, gh):
 
 
 class _End:
-    """mitmproxy's RequestEndOfMessage."""
+    """The end of a request's body, as an event the stream might still be handed."""
 
 
 def _http_layer():
@@ -1344,57 +1347,59 @@ def _http_layer():
     layers = types.SimpleNamespace(
         HttpStream=HttpStream, HttpResponseHeadersHook=lambda flow: ("responseheaders", flow)
     )
-    return layers, types.SimpleNamespace(RequestEndOfMessage=_End)
+    return layers
 
 
 def test_the_patch_sends_the_answer_and_drops_the_body(gh):
-    layers, events = _http_layer()
-    assert gh.module._answer_streamed_requests(layers, events) is None
+    layers = _http_layer()
+    assert gh.module._answer_streamed_requests(layers) is None
     stream = layers.HttpStream(types.SimpleNamespace(status_code=403))
 
     out = list(stream.start_request_stream())
     assert out == [("responseheaders", stream.flow), "response sent"]
     assert stream.flow.request.stream is False and not stream.request_body_buf
-    assert stream.calls == ["send_response"]
+    # The flow is done at once, so the response ends (END_STREAM over HTTP/2) without waiting for
+    # the upload: a client that waits for the answer before sending the rest gets it.
+    assert stream.calls == ["send_response", "flow_done"]
 
-    assert list(stream.client_state(object())) == []  # a chunk of the body: dropped
-    assert stream.server_state == stream.state_done  # nothing is waited for upstream
-    list(stream.client_state(_End()))
-    assert stream.client_state == stream.state_done
+    # Whatever of the body still reaches the stream (mitmproxy hands it the buffer it had when it
+    # chose to stream mid-body) is dropped, and finishes nothing twice.
+    assert list(stream.client_state(object())) == []
+    assert list(stream.client_state(_End())) == []
     assert stream.calls == ["send_response", "flow_done"]
 
 
 def test_the_patch_leaves_a_request_with_no_answer_to_mitmproxy(gh):
-    layers, events = _http_layer()
-    gh.module._answer_streamed_requests(layers, events)
+    layers = _http_layer()
+    gh.module._answer_streamed_requests(layers)
     stream = layers.HttpStream(None)
     assert list(stream.start_request_stream()) == ["dial upstream"]
 
 
 def test_the_patch_applies_once(gh):
-    layers, events = _http_layer()
-    gh.module._answer_streamed_requests(layers, events)
+    layers = _http_layer()
+    gh.module._answer_streamed_requests(layers)
     patched = layers.HttpStream.start_request_stream
-    assert gh.module._answer_streamed_requests(layers, events) is None
+    assert gh.module._answer_streamed_requests(layers) is None
     assert layers.HttpStream.start_request_stream is patched
 
 
 def test_a_mitmproxy_whose_method_changed_is_left_alone(gh):
-    layers, events = _http_layer()
+    layers = _http_layer()
 
     def start_request_stream(self):  # a release that answers it itself, or raises otherwise
         yield "something new"
 
     layers.HttpStream.start_request_stream = start_request_stream
-    assert "changed" in gh.module._answer_streamed_requests(layers, events)
+    assert "changed" in gh.module._answer_streamed_requests(layers)
     assert layers.HttpStream.start_request_stream is start_request_stream
 
 
 def test_a_mitmproxy_missing_a_method_the_patch_calls_is_left_alone(gh):
-    layers, events = _http_layer()
+    layers = _http_layer()
     original = layers.HttpStream.start_request_stream
     del layers.HttpStream.flow_done
-    assert "isn't the one this addon patches" in gh.module._answer_streamed_requests(layers, events)
+    assert "isn't the one this addon patches" in gh.module._answer_streamed_requests(layers)
     assert layers.HttpStream.start_request_stream is original
 
 
