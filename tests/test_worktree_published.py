@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 
 import pytest
 
@@ -145,8 +146,24 @@ def test_a_replaced_file_reads_as_missing_for_a_moment(main, monkeypatch):
     file = worktree_published.path(main, boxmounts.to_box_dir())
     text = file.read_text()
     file.unlink()
-    monkeypatch.setattr(worktree_published.time, "sleep", lambda s: file.write_text(text))
+    # `worktree_published.time` IS the time module, so any thread in this worker that sleeps calls
+    # the stand-in. A plain write from another thread raced this read and parsed as torn JSON
+    # (unknown) under the full parallel suite. So only this thread brings the file back, and whole,
+    # as the rename on your computer does.
+    me, idle = threading.get_ident(), worktree_published.time.sleep
+    looks: list[float] = []
+
+    def wait(seconds):
+        if threading.get_ident() != me:
+            return idle(seconds)
+        looks.append(seconds)
+        tmp = file.with_name(file.name + ".tmp")
+        tmp.write_text(text)
+        tmp.replace(file)
+
+    monkeypatch.setattr(worktree_published.time, "sleep", wait)
     assert worktree_published.read(main) == frozenset()
+    assert len(looks) == 1  # missing at first, found on the second look
 
 
 def test_the_supervisor_keeps_it_current(main, monkeypatch):
