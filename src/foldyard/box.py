@@ -1790,11 +1790,17 @@ _POLL_S = 1.0  # how often the launch gate re-reads the mirror while it waits
 _CATCH_UP_S = 10.0  # most it then waits for the proxy to take the flip (a stalled supervisor)
 
 
-def _mode_of(axis: str) -> str:
-    """This axis's rung as the box sees it (the mirror, lapsed TTLs reading as off)."""
+def _posture(axis: str) -> tuple[str, int]:
+    """This axis's rung as the box sees it (the mirror, lapsed TTLs reading as off), and the
+    posture generation it was written at: read together, so the pair names one flip."""
     from . import devmode
 
-    return devmode.read()["mode"].get(axis, "off")
+    state = devmode.read()
+    return state["mode"].get(axis, "off"), state["generation"]
+
+
+def _mode_of(axis: str) -> str:
+    return _posture(axis)[0]
 
 
 def _mirror_written() -> str | None:
@@ -1804,13 +1810,47 @@ def _mirror_written() -> str | None:
     return devmode.read()["written"]
 
 
-def _await_proxy() -> None:
+def _applied() -> dict | None:
+    """What the host supervisor has applied, as the mirror carries it: ``{"mode": {switch:
+    level}, "generation": {switch: n}}``. None when it carries no record (a supervisor still
+    running code from before the record existed)."""
+    from . import devmode
+
+    record = devmode.read()["applied"]
+    if not isinstance(record, dict):
+        return None
+    levels, generations = record.get("mode"), record.get("generation")
+    if not isinstance(levels, dict) or not isinstance(generations, dict):
+        return None
+    return {"mode": levels, "generation": generations}
+
+
+def _acknowledges(record: dict, axis: str, level: str, generation: int) -> bool:
+    """Whether ``record`` says the supervisor has applied ``axis`` at ``level`` for the flip at
+    ``generation`` or a later one. The level alone isn't enough: turned off and on again within a
+    tick, the earlier `on` record still matches while the proxy holds the `off` settings."""
+    applied_at = (record.get("generation") or {}).get(axis)
+    return (
+        (record.get("mode") or {}).get(axis) == level
+        and type(applied_at) is int
+        and applied_at >= generation
+    )
+
+
+def _await_proxy(axis: str, level: str, generation: int) -> None:
     """After the flip: `fy mode` writes the mirror at once, but the proxy only learns on the
-    supervisor's next tick — which writes the mirror BEFORE the proxy's live settings. Two mirror
-    writes past the flip mean a whole tick has applied it. Bounded, so a stalled supervisor delays
-    the launch rather than hanging it."""
-    seen = [_mirror_written()]
+    supervisor's next tick. The supervisor records a switch as applied once its daemon is up and
+    holds its settings, at the posture's generation, and the mirror carries that record: wait
+    until it shows ``axis`` at ``level`` for this flip (``generation``) or a later one. A
+    supervisor from before the record: two mirror writes past the flip mean a whole tick has
+    applied it. Bounded, so a stalled supervisor delays the launch rather than hanging it."""
     deadline = time.monotonic() + _CATCH_UP_S
+    if (record := _applied()) is not None:
+        while not _acknowledges(record, axis, level, generation) and time.monotonic() < deadline:
+            time.sleep(_POLL_S / 4)
+            record = _applied() or {}
+        return
+    seen = [_mirror_written()]
     while len(seen) < 3 and time.monotonic() < deadline:
         time.sleep(_POLL_S / 4)
         stamp = _mirror_written()
@@ -1835,13 +1875,14 @@ def _await_credential(axis: str, agent: str, keyless_kind: str) -> bool:
         return True
     _err("  Waiting for it… (Enter launches anyway, Ctrl-C cancels)")
     try:
-        while _mode_of(axis) == "off":
+        while (posture := _posture(axis))[0] == "off":
             ready, _, _ = select.select([sys.stdin], [], [], _POLL_S)
             if ready:
                 sys.stdin.readline()
                 return True
-        _err(f"✓ {axis}=on — launching {agent} once the proxy has it…")
-        _await_proxy()
+        level, generation = posture
+        _err(f"✓ {axis}={level} — launching {agent} once the proxy has it…")
+        _await_proxy(axis, level, generation)
     except KeyboardInterrupt:
         _err("")
         return False

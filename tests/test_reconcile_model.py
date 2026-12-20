@@ -9,9 +9,10 @@ operations, each checked against a small pure-python model of what the posture t
 What runs is the REAL code on real state files in a temp dir: ``devmode.set_mode`` (the
 coherence gate + the mirror refresh), ``supervisor.expire_user_modes`` (TTL expiry + the settle
 cascade), ``run_capability_probes`` → ``_advance_capability_baseline`` → ``write_capabilities``
-→ ``_react_to_capability_edges`` and the box-up mirror write — the exact per-worktree tick loop
-from ``reconcile_once`` (``for wt in up_worktrees() or [""]`` under ``config.using`` of each
-worktree's config) — with the clock driven through the ``fy clock`` skew env. The world is a
+→ ``_react_to_capability_edges`` and the box-up mirror write at the end of the tick
+(``_publish_applied``) — the exact per-worktree tick loop from ``reconcile_once`` (``for wt in
+up_worktrees() or [""]`` under ``config.using`` of each worktree's config) — with the clock driven
+through the ``fy clock`` skew env. The world is a
 fixed two-axis synthetic consumer — an identity ladder with an emergency rung and a dependent
 axis, the minimal shape with every interaction the model checks (the varied-registry generation
 lives in test_properties.py) — replicated across TWO checkouts: main (``""``) and one worktree,
@@ -336,6 +337,7 @@ class ModeStateModel(RuleBasedStateMachine):
         up = sorted(self.up)
         processed = up or [""]  # reconcile_once's loop: up boxes, or the main fallback
         capabilities: dict[str, dict] = {}
+        reconciled: dict = {}  # worktree → (config, mode, generation): the end-of-tick mirrors
         merged_by_wt: dict[str, dict[str, bool]] = {}
         notes_before = len(self.notifications)
 
@@ -349,15 +351,10 @@ class ModeStateModel(RuleBasedStateMachine):
 
             # ── the real per-worktree slice, exactly as reconcile_once runs it ────────
             with config.using(self._cfgs[wt]):
+                generation = devmode.generation()  # before the mode, as the real tick reads it
                 mode = supervisor.expire_user_modes()
                 capabilities[wt] = supervisor.run_capability_probes(wt, mode)
-                if wt in up:
-                    devmode.write_mirror(
-                        mode,
-                        devmode.read()["expires"],
-                        devmode.daemon_status(mode),
-                        capabilities[wt],
-                    )
+                reconciled[wt] = (self._cfgs[wt], mode, generation)
                 # Expiry lands coherent + durable, per checkout.
                 assert mode == expected_mode
                 durable = devmode.read(apply_expiry=False)
@@ -386,6 +383,9 @@ class ModeStateModel(RuleBasedStateMachine):
                 }
 
         # ── the shared (cross-worktree) tail of the tick ──────────────────────────────
+        # The mirrors go out at the END of the real tick, after its daemons (whose readiness this
+        # world doesn't model: none to wait for, so every switch reads as applied).
+        supervisor._publish_applied(reconciled, up, {}, capabilities)
         expected_edges = set()
         for wt, merged in merged_by_wt.items():
             prev_axes = self.baseline_ok.get(wt, {})

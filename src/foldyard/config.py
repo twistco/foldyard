@@ -3508,6 +3508,15 @@ def stack_lapse_file() -> Path:
     return posture_dir() / "stack-lapse.json"
 
 
+def applied_file() -> Path:
+    """This worktree's record of what the supervisor has APPLIED — per switch, the level and the
+    posture generation it took effect at, its daemon up and holding its settings
+    (``supervisor.applied_record``). Written by the supervisor
+    only; the box reads the copy :func:`foldyard.devmode.write_mirror` puts in the mirror, which
+    is what a keyless launch waits on after a flip (``box._await_proxy``)."""
+    return posture_dir() / "applied.json"
+
+
 def host_env_file() -> Path:
     """The SHARED identity env (App IDs, PEM secret names) — one per project, not per worktree
     (the minters serving every branch read it). ``FOLDYARD_HOST_ENV`` wins, else

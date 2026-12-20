@@ -1857,6 +1857,8 @@ def reconcile_once(children: dict[str, Child], nagged: dict[str, float]) -> None
     owner: dict[str, str] = {}  # daemon name → the worktree it serves (the readiness record's)
     unserved: dict[str, str] = {}  # worktree → why the tick runs nothing for it
     capabilities: dict[str, dict] = {}
+    # worktree → (its config, its mode, the posture generation read before that mode)
+    reconciled: dict[str, tuple[config.Config, dict, int]] = {}
     for wt in active:
         cfg = devmode.worktree_config(wt)  # the ADOPTED config for this checkout (configpin)
         with config.using(cfg):
@@ -1871,6 +1873,10 @@ def reconcile_once(children: dict[str, Child], nagged: dict[str, float]) -> None
                 )
                 continue
             _report_engine_refused(wt)
+            # BEFORE the mode: a flip between the two makes the mode newer than the generation,
+            # so the record can only under-claim (a launch waits a tick longer), never claim a
+            # flip this tick didn't apply.
+            generation = devmode.generation()
             mode = expire_user_modes()
             _report_held(wt, mode)
             _report_inject_overlaps(wt, mode)
@@ -1896,10 +1902,7 @@ def reconcile_once(children: dict[str, Child], nagged: dict[str, float]) -> None
                 mode,
                 warming=_warming_axes(devmode.axis_daemon(), desired, children, _blocked),
             )
-            if wt in up:
-                devmode.write_mirror(
-                    mode, devmode.read()["expires"], devmode.daemon_status(mode), capabilities[wt]
-                )
+            reconciled[wt] = (cfg, mode, generation)
     # Diff this tick's merged capability map against the last PUBLISHED one and react to the
     # edges: a lapse pushes a macOS notification (the mid-session surface `fy mode` can't be),
     # a heal additionally kicks the configured service resnapshot (consolidation proposal C).
@@ -1948,6 +1951,71 @@ def reconcile_once(children: dict[str, Child], nagged: dict[str, float]) -> None
             "detail": detail,
         }
     _publish_ready(active, jobs, unserved, code_moved=code_moved)
+    settled = {
+        name: jobs[name]["state"] == "up" and _live_settled(spec) for name, spec in desired.items()
+    }
+    _publish_applied(reconciled, up, settled, capabilities)
+
+
+def applied_record(
+    mode: dict[str, str], generation: int, previous: dict, settled: Collection[str]
+) -> dict:
+    """What to record as applied: ``{"mode": {switch: level}, "generation": {switch: n}}``. A
+    switch whose daemon has settled takes its level in ``mode`` at ``generation``, the posture's
+    when the tick read it; one that hasn't keeps its earlier level and generation, or makes no
+    claim if it had none. Per switch, so a crash-looping minter on one switch never holds back
+    another's flip. The generation is what makes it an acknowledgment of a FLIP: turned off and on
+    again within a tick, the earlier `on` is still the right level but an older generation, so a
+    launch waiting on the second flip doesn't take it (box._await_proxy). A kept claim from a later
+    generation than ``generation`` is dropped: the posture file was reset and its count started
+    again, so that claim would acknowledge flips it never saw."""
+    levels: dict[str, str] = {}
+    generations: dict[str, int] = {}
+    before, counted = previous.get("mode") or {}, previous.get("generation") or {}
+    for axis, level in mode.items():
+        if axis in settled:
+            levels[axis], generations[axis] = level, generation
+        elif axis in before and type(n := counted.get(axis)) is int and n <= generation:
+            levels[axis], generations[axis] = before[axis], n
+    return {"mode": levels, "generation": generations}
+
+
+def _publish_applied(
+    reconciled: dict[str, tuple[config.Config, dict, int]],
+    up: list[str],
+    settled: dict[str, bool],
+    capabilities: dict[str, dict],
+) -> None:
+    """End of the tick, per reconciled worktree: record what it now has applied, then refresh its
+    mirror (box up only). After the daemon loop on purpose. `fy mode` writes the mirror at once,
+    but a flip reaches the proxy only when this tick writes its live settings, and the box's
+    launch gate waits on the record (box._await_proxy): written here, it's never ahead of the
+    daemons. A switch settles when its daemon is up and holds its settings, or when it has no
+    daemon to wait for: none at all, or none this mode demands."""
+    for wt, (cfg, mode, generation) in reconciled.items():
+        with config.using(cfg):
+            daemon_of = devmode.axis_daemon()
+            done = {
+                axis
+                for axis in mode
+                if (daemon := daemon_of.get(axis)) is None or settled.get(daemon, True)
+            }
+            try:
+                previous = devmode.applied() or {}
+                devmode.write_applied(applied_record(mode, generation, previous, done))
+            except OSError as e:  # like the other state writers: say it, never stop the tick
+                log(f"✗ {wt or 'main'}: couldn't record what is applied: {e}")
+            if wt in up:
+                # The mode as it stands NOW, not as the tick began: daemons can take a while to
+                # start, and a flip meanwhile mustn't be overwritten with the older mode.
+                current = devmode.read()
+                devmode.write_mirror(
+                    current["mode"],
+                    current["expires"],
+                    devmode.daemon_status(current["mode"]),
+                    capabilities[wt],
+                    generation=current["generation"],
+                )
 
 
 def _port_sharers(desired: dict[str, dict], children: dict[str, Child]) -> dict[str, str]:
@@ -2001,7 +2069,7 @@ def _sync_live(name: str, spec: dict, *, running: bool) -> bool:
     if not live:
         return False
     path = Path(live["path"])
-    text = json.dumps(live["data"], indent=2, sort_keys=True) + "\n"
+    text = _live_text(live)
     try:
         if path.read_text() == text:
             return False
@@ -2020,6 +2088,23 @@ def _sync_live(name: str, spec: dict, *, running: bool) -> bool:
     if running:
         log(f"{name} settings updated — {spec.get('label', '')} (no restart)")
     return True
+
+
+def _live_text(live: dict) -> str:
+    return json.dumps(live["data"], indent=2, sort_keys=True) + "\n"
+
+
+def _live_settled(spec: dict) -> bool:
+    """Whether a daemon's live settings are on disk as its spec says (True for a daemon with
+    none): what it reads when it starts and re-reads on every request, so with the daemon up the
+    next request meets them. False after a live-settings write that failed."""
+    live = spec.get("live")
+    if not live:
+        return True
+    try:
+        return Path(live["path"]).read_text() == _live_text(live)
+    except OSError:
+        return False
 
 
 class ChildStep(enum.Enum):
@@ -2441,7 +2526,10 @@ def _shut_down(children: dict[str, Child]) -> None:
         with config.using(devmode.worktree_config(wt)):
             state = devmode.read()
             devmode.write_mirror(
-                state["mode"], state["expires"], devmode.daemon_status(state["mode"])
+                state["mode"],
+                state["expires"],
+                devmode.daemon_status(state["mode"]),
+                generation=state["generation"],
             )
     log("bye")
 

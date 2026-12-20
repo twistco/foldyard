@@ -4,9 +4,11 @@ derivation, and the per-mode daemon specs. State I/O is isolated to a tmp dir vi
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import subprocess
+import threading
 import time
 from datetime import timedelta
 from pathlib import Path
@@ -466,6 +468,172 @@ def test_box_reads_mirror_not_auth(isolated_state, monkeypatch):
     devmode.write_mirror({"gcp": "logs", "github": "off"}, {}, {})
     monkeypatch.setattr(devmode, "in_box", lambda: True)
     assert devmode.read()["mode"]["gcp"] == "logs"
+
+
+# ── the mirror over virtiofs: a name the host renames over reads as MISSING in the guest ────────
+# until the guest's cached entry times out (~1 s on vz, 5 s on libkrun: libkrun#888), and the
+# supervisor renames the mirror over every tick. link(2) looks its target up afresh and then fails
+# without creating anything — the git shim's `ln -dT / <name>` (fy_relookup).
+
+
+def test_the_box_looks_the_mirror_up_afresh_before_reading_it(isolated_state, monkeypatch):
+    # The fake link stands in for the server: only a fresh lookup finds the replaced file, so the
+    # read sees the posture only if the relookup came FIRST.
+    mirror = isolated_state["mirror"]
+    calls: list = []
+
+    def fresh_lookup(src, dst):
+        calls.append((src, Path(dst)))
+        mirror.write_text(json.dumps({"github": "on", "written": "w"}))
+        raise FileExistsError(dst)
+
+    monkeypatch.setattr(devmode, "in_box", lambda: True)
+    monkeypatch.setattr(devmode.os, "link", fresh_lookup)
+    state = devmode.read()
+    assert calls == [("/", mirror)]
+    assert state["written"] == "w" and state["mode"]["github"] == "on"
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [FileExistsError("exists"), PermissionError("a directory"), OSError(18, "cross-device")],
+)
+def test_the_relookup_swallows_every_refusal(isolated_state, monkeypatch, refusal):
+    # EEXIST, EPERM (a directory is never linked) or EXDEV ("/" is another mount): each is the
+    # expected end of the lookup, never an error for the reader.
+    isolated_state["mirror"].write_text(json.dumps({"written": "w"}))
+
+    def refuse(src, dst):
+        raise refusal
+
+    monkeypatch.setattr(devmode, "in_box", lambda: True)
+    monkeypatch.setattr(devmode.os, "link", refuse)
+    assert devmode.read()["written"] == "w"
+
+
+def test_the_host_reads_its_own_file_without_a_relookup(isolated_state, monkeypatch):
+    calls: list = []
+    monkeypatch.setattr(devmode.os, "link", lambda src, dst: calls.append(dst))
+    devmode.read()
+    assert calls == []
+
+
+# ── the posture's GENERATION: which flip a record acknowledges ──────────────────────────────────
+
+
+def test_every_posture_write_stamps_the_next_generation(isolated_state, monkeypatch):
+    monkeypatch.setattr(devmode, "up_worktrees", lambda: [""])
+    assert devmode.read()["generation"] == 0 and devmode.generation() == 0  # nothing written yet
+    devmode.set_mode({"github": "on"})
+    assert devmode.read()["generation"] == 1 and devmode.generation() == 1
+    devmode.set_mode({"github": "off"})
+    assert devmode.generation() == 2
+    # The mirror carries the generation of the posture it shows, so a box can name the flip.
+    assert json.loads(isolated_state["mirror"].read_text())["generation"] == 2
+    monkeypatch.setattr(devmode, "in_box", lambda: True)
+    assert devmode.read()["generation"] == 2
+
+
+def test_two_posture_writes_at_once_keep_both_changes_and_a_generation_each(
+    isolated_state, monkeypatch
+):
+    # `fy mode` and the supervisor's time-limit expiry are separate processes, each reading the
+    # posture, changing it and writing it back. Here the first pauses between its read and its
+    # write while the second runs: unserialised, the second's change is lost to the first's
+    # write, and both stamp the same generation, which then names two flips.
+    real, paused = devmode.registry, []
+
+    class _Pausing:
+        def __getattr__(self, name):
+            return getattr(real(), name)
+
+        def mode_issues(self, mode, **kw):
+            if not paused:
+                paused.append(True)
+                run = contextvars.copy_context().run  # the bound config rides along
+                second = threading.Thread(target=run, args=(devmode.set_mode, {"gcp": "logs"}))
+                second.start()
+                second.join(timeout=0.3)  # unserialised it's done by now; serialised it waits
+                pending.append(second)
+            return real().mode_issues(mode, **kw)
+
+    pending: list[threading.Thread] = []
+    monkeypatch.setattr(devmode, "registry", _Pausing)
+    devmode.set_mode({"github": "on"})
+    pending[0].join(timeout=5)
+    assert not pending[0].is_alive()
+    state = devmode.read()
+    assert (state["mode"]["github"], state["mode"]["gcp"]) == ("on", "logs")
+    assert state["generation"] == 2
+
+
+@pytest.mark.parametrize("planted", ["9", True, 1.5, None, [3]])
+def test_a_generation_that_isnt_a_whole_number_reads_as_none_yet(isolated_state, planted):
+    isolated_state["auth"].write_text(json.dumps({"generation": planted}))
+    assert devmode.read()["generation"] == 0 and devmode.generation() == 0
+
+
+def test_the_mirror_carries_a_generation_only_when_given(isolated_state):
+    devmode.write_mirror({"github": "on"}, {}, {}, generation=4)
+    assert json.loads(isolated_state["mirror"].read_text())["generation"] == 4
+    devmode.write_mirror({"github": "on"}, {}, {})
+    assert "generation" not in json.loads(isolated_state["mirror"].read_text())
+
+
+# ── what the supervisor has APPLIED: the handshake a launch waits on ────────────────────────────
+
+_RECORD = {"mode": {"github": "on"}, "generation": {"github": 3}}
+
+
+def test_write_applied_keeps_the_record_on_the_host(isolated_state):
+    assert devmode.applied() is None  # nothing recorded yet
+    assert devmode.write_applied(_RECORD) is True
+    assert devmode.applied() == _RECORD
+    assert config.applied_file().parent == config.posture_dir()  # host state, never the mount
+
+
+def test_write_applied_rewrites_only_on_change(isolated_state):
+    devmode.write_applied(_RECORD)
+    first = config.applied_file().read_text()
+    assert devmode.write_applied(_RECORD) is False
+    assert config.applied_file().read_text() == first  # its `at` is when the record took effect
+    later = {"mode": {"github": "on"}, "generation": {"github": 4}}  # same level, a later flip
+    assert devmode.write_applied(later) is True
+    assert devmode.applied() == later
+
+
+@pytest.mark.parametrize(
+    "planted", [{"mode": {"github": "on"}}, {"mode": [], "generation": {}}, {"generation": {}}, []]
+)
+def test_a_malformed_record_reads_as_none(isolated_state, planted):
+    config.applied_file().parent.mkdir(parents=True, exist_ok=True)
+    config.applied_file().write_text(json.dumps(planted))
+    assert devmode.applied() is None
+
+
+def test_the_mirror_carries_the_applied_record(isolated_state, monkeypatch):
+    devmode.write_applied(_RECORD)
+    devmode.write_mirror({"github": "on"}, {}, {})
+    record = json.loads(isolated_state["mirror"].read_text())["applied"]
+    assert record["mode"] == {"github": "on"} and record["generation"] == {"github": 3}
+    assert record["at"]
+
+    monkeypatch.setattr(devmode, "in_box", lambda: True)
+    assert devmode.read()["applied"]["generation"] == {"github": 3}
+
+
+def test_a_mirror_without_an_applied_record_carries_none(isolated_state, monkeypatch):
+    devmode.write_mirror({"github": "on"}, {}, {})
+    assert "applied" not in json.loads(isolated_state["mirror"].read_text())
+    monkeypatch.setattr(devmode, "in_box", lambda: True)
+    assert devmode.read()["applied"] is None
+
+
+def test_the_host_never_reads_an_applied_record_from_the_mirror(isolated_state):
+    # The box can write the mirror: a record planted there says nothing on your computer.
+    isolated_state["mirror"].write_text(json.dumps({"applied": _RECORD}))
+    assert devmode.applied() is None
+    assert devmode.read()["applied"] is None
 
 
 # ── per-worktree reconcile set (the ONE supervisor serves N worktrees) ──────────────────

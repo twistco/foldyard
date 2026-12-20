@@ -184,6 +184,35 @@ def _load(path: Path) -> dict:
         return {}
 
 
+def _relookup(path: Path) -> None:
+    """Make the guest ask the share for ``path`` afresh before it is read. Over virtiofs the guest
+    caches a name's lookup, so a file the HOST renamed over reads as missing until the entry times
+    out: up to ~1 s on Lima's vz, 5 s on libkrun (libkrun#888, the guest dentry's
+    ``entry_timeout``). The supervisor renames the mirror over every tick, so a box polling it hit
+    that gap and read "no posture": every switch at its default and no ``written`` stamp. link(2)
+    looks its target up as a create does, which always asks the server, then fails (EEXIST, EXDEV
+    or EPERM: a directory is never linked) and creates nothing: the git shim's ``ln -dT / <name>``
+    (``fy_relookup``). What remains is the host replacing the file during the read itself."""
+    try:
+        os.link("/", path)
+    except OSError:
+        pass
+
+
+def _generation_of(raw: dict) -> int:
+    """The posture's generation in a parsed posture file or mirror: a count every posture write
+    (:func:`set_mode`) moves on by one, so a record of what the supervisor applied can say WHICH
+    flip it acknowledges, not just which level (``supervisor.applied_record``). 0 before the first
+    write, and for anything that isn't a whole number (the mirror is box-writable)."""
+    value = raw.get("generation")
+    return value if type(value) is int else 0
+
+
+def generation() -> int:
+    """This worktree's posture generation, from the authoritative file. Host only."""
+    return _generation_of(_load(config.mode_file()))
+
+
 def read(apply_expiry: bool = True, settle: bool = True) -> dict:
     """Current posture from the right source for where we run.
 
@@ -194,7 +223,11 @@ def read(apply_expiry: bool = True, settle: bool = True) -> dict:
     sees a mode the supervisor won't write. ``settle=False`` leaves that to the caller
     (:func:`set_mode`, whose own updates may be what a stranded switch needs).
     """
-    src = config.mirror_file() if in_box() else config.mode_file()
+    if in_box():
+        src = config.mirror_file()
+        _relookup(src)
+    else:
+        src = config.mode_file()
     raw = _load(src)
     rungs = axes()
     defaults = axis_defaults()
@@ -222,27 +255,69 @@ def read(apply_expiry: bool = True, settle: bool = True) -> dict:
         "daemons": raw.get("daemons"),
         "capabilities": raw.get("capabilities"),  # box mirror only; the host reads the state file
         "stack_lapse": raw.get("stack_lapse"),  # box mirror only; see stack_lapse()
+        "applied": raw.get("applied"),  # box mirror only; the host reads applied()
+        "generation": _generation_of(raw),
         "source": str(src),
     }
 
 
 def write_mirror(
-    mode: dict, expires: dict, daemons: dict | None, capabilities: dict | None = None
+    mode: dict,
+    expires: dict,
+    daemons: dict | None,
+    capabilities: dict | None = None,
+    generation: int | None = None,
 ) -> None:
     """The informational copy on the shared mount, for box sessions. Host only. ``capabilities``
     is the supervisor's probe results for THIS worktree (axis → {ok, detail, checked}) so an
     in-box ``fy mode`` can render a DEGRADED axis; callers without probe results (``fy mode``
-    itself) pass None and the mirror simply carries no capability claim until the next tick."""
+    itself) pass None and the mirror simply carries no capability claim until the next tick.
+    ``generation`` is that of ``mode``, read with it: what a launch names as the flip it waits
+    for (box._await_proxy)."""
     payload = {**mode, "expires": expires, "written": _iso(now()), "daemons": daemons or {}}
     if capabilities is not None:
         payload["capabilities"] = capabilities
+    if generation is not None:
+        payload["generation"] = generation
     # A COPY of the host's record of a lapse the running stack hasn't caught up with, so the box's
     # `fy doctor` can say it too. The host never reads it back from here (stack_lapse).
     if lapse := _load(config.stack_lapse_file()):
         payload["stack_lapse"] = lapse
+    # Likewise a COPY of what the supervisor has applied, so a launch can wait for a flip to reach
+    # the proxy (box._await_proxy). `fy mode` copies the record as it stands: the levels it just
+    # set aren't applied until the supervisor says so.
+    if record := _load(config.applied_file()):
+        payload["applied"] = record
     # On the mount: never through a symlink the box planted there (mountwrite).
     data = (json.dumps(payload, indent=2) + "\n").encode()
     mountwrite.write_file(config.mirror_file(), data, within=config.repo_root())
+
+
+def applied() -> dict | None:
+    """What the supervisor has applied for this worktree (``supervisor.applied_record``):
+    ``{"mode": {switch: level}, "generation": {switch: n}}``, or None before its first record (or
+    for a file that isn't one). Host only: read from the host's state dir, never from the mirror
+    the box can write."""
+    raw = _load(config.applied_file())
+    record = raw if isinstance(raw, dict) else {}
+    levels, generations = record.get("mode"), record.get("generation")
+    if not isinstance(levels, dict) or not isinstance(generations, dict):
+        return None
+    return {"mode": levels, "generation": generations}
+
+
+def write_applied(record: dict) -> bool:
+    """Store ``record`` as what is applied, when it differs from the stored one; True when it
+    wrote. ``at`` is when it took effect, so an unchanged tick leaves the file alone. The
+    supervisor's, once per tick; host only."""
+    if applied() == record:
+        return False
+    path = config.applied_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps({**record, "at": _iso(now())}, indent=2) + "\n")
+    os.replace(tmp, path)
+    return True
 
 
 def missing_secrets(updates: dict[str, str]) -> list:
@@ -322,6 +397,40 @@ def set_mode(
             "(the authoritative file lives in your home directory, outside the shared mount)."
         )
     validate_updates(updates)
+    # One posture write at a time, across processes (`fy mode`, the TUI, the supervisor's
+    # expiry): each reads what the last wrote, so none undoes another's change and each moves
+    # the generation on by one. The stack reconcile stays outside the lock, being slow.
+    with _posture_lock():
+        mode, expires, prev_posture = _write_posture(updates, ttl, force)
+    new_posture = posture_signature(mode)
+    # set_mode is the single host-side choke point every posture change routes through (CLI + TUI +
+    # the supervisor's TTL expiry), so it's where the running stack is reconciled to the new
+    # posture — whenever the posture SIGNATURE (derived env incl. COMPOSE_PROFILES, plus the
+    # overlay -f list) changed: profile toggles (gcp=off→logs adds the metadata emulator) AND
+    # overlay/env-only changes (llm=off→record flips TANGIBLE_LLM_MODE) both count. Best-effort +
+    # already-up-only; see stack.reconcile_posture. `reconcile=False` lets the TUI apply the file
+    # FIRST (instant button highlight) then run the slow compose reconcile off the UI thread via
+    # `reconcile_stack`. The supervisor's expiry passes it too, and never reconciles: compose in
+    # the tick can outlast the heartbeat, so it records the lapse instead (record_stack_lapse).
+    if reconcile:
+        reconcile_stack(prev_posture, new_posture, sink=reconcile_sink)
+    return {
+        "mode": mode,
+        "expires": expires,
+        "prev_posture": prev_posture,
+        "new_posture": new_posture,
+        # kept for display convenience (the TUI's notify line)
+        "prev_profiles": prev_posture["env"].get("COMPOSE_PROFILES", ""),
+        "new_profiles": new_posture["env"].get("COMPOSE_PROFILES", ""),
+    }
+
+
+def _write_posture(
+    updates: dict[str, str], ttl: int | None, force: bool
+) -> tuple[dict, dict, dict]:
+    """:func:`set_mode`'s read, change and write of the posture file (+ mirror), under
+    :func:`_posture_lock`. Returns the new mode and expiries, and the posture signature as
+    written before."""
     emergency_rungs = emergency()
 
     state = read(apply_expiry=True, settle=False)
@@ -369,33 +478,32 @@ def set_mode(
 
     auth_file = config.mode_file()
     auth_file.parent.mkdir(parents=True, exist_ok=True)
-    auth_file.write_text(json.dumps({**mode, "expires": expires}, indent=2) + "\n")
+    # Every write moves the generation on, so the supervisor's record can say which flip it has
+    # applied, and a launch never mistakes an earlier flip's record for this one's.
+    generation = state["generation"] + 1
+    auth_file.write_text(
+        json.dumps({**mode, "expires": expires, "generation": generation}, indent=2) + "\n"
+    )
     # Refresh an existing mirror, but CREATE one only while this checkout's box is up: `fy mode`
     # (and the supervisor's TTL expiry, which lands here) against a fully-down project must not
     # re-dirty a clean checkout — the supervisor seeds the mirror within a tick of a box-up.
     if config.mirror_file().exists() or config.active_worktree() in up_worktrees():
-        write_mirror(mode, expires, daemon_status(mode))
-    new_posture = posture_signature(mode)
-    # set_mode is the single host-side choke point every posture change routes through (CLI + TUI +
-    # the supervisor's TTL expiry), so it's where the running stack is reconciled to the new
-    # posture — whenever the posture SIGNATURE (derived env incl. COMPOSE_PROFILES, plus the
-    # overlay -f list) changed: profile toggles (gcp=off→logs adds the metadata emulator) AND
-    # overlay/env-only changes (llm=off→record flips TANGIBLE_LLM_MODE) both count. Best-effort +
-    # already-up-only; see stack.reconcile_posture. `reconcile=False` lets the TUI apply the file
-    # FIRST (instant button highlight) then run the slow compose reconcile off the UI thread via
-    # `reconcile_stack`. The supervisor's expiry passes it too, and never reconciles: compose in
-    # the tick can outlast the heartbeat, so it records the lapse instead (record_stack_lapse).
-    if reconcile:
-        reconcile_stack(prev_posture, new_posture, sink=reconcile_sink)
-    return {
-        "mode": mode,
-        "expires": expires,
-        "prev_posture": prev_posture,
-        "new_posture": new_posture,
-        # kept for display convenience (the TUI's notify line)
-        "prev_profiles": prev_posture["env"].get("COMPOSE_PROFILES", ""),
-        "new_profiles": new_posture["env"].get("COMPOSE_PROFILES", ""),
-    }
+        write_mirror(mode, expires, daemon_status(mode), generation=generation)
+    return mode, expires, prev_posture
+
+
+@contextlib.contextmanager
+def _posture_lock() -> Iterator[None]:
+    """Held around :func:`_write_posture` and nothing slower. Its own lock file beside the
+    posture file, so it never meets :func:`_lapse_lock`. Host only."""
+    path = config.mode_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path.with_name(path.name + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def posture_signature(mode: dict) -> dict:
