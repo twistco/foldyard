@@ -2526,7 +2526,10 @@ def _shut_down(children: dict[str, Child]) -> None:
         with config.using(devmode.worktree_config(wt)):
             state = devmode.read()
             devmode.write_mirror(
-                state["mode"], state["expires"], devmode.daemon_status(state["mode"])
+                state["mode"],
+                state["expires"],
+                devmode.daemon_status(state["mode"]),
+                generation=state["generation"],
             )
     log("bye")
 

@@ -397,6 +397,40 @@ def set_mode(
             "(the authoritative file lives in your home directory, outside the shared mount)."
         )
     validate_updates(updates)
+    # One posture write at a time, across processes (`fy mode`, the TUI, the supervisor's
+    # expiry): each reads what the last wrote, so none undoes another's change and each moves
+    # the generation on by one. The stack reconcile stays outside the lock, being slow.
+    with _posture_lock():
+        mode, expires, prev_posture = _write_posture(updates, ttl, force)
+    new_posture = posture_signature(mode)
+    # set_mode is the single host-side choke point every posture change routes through (CLI + TUI +
+    # the supervisor's TTL expiry), so it's where the running stack is reconciled to the new
+    # posture — whenever the posture SIGNATURE (derived env incl. COMPOSE_PROFILES, plus the
+    # overlay -f list) changed: profile toggles (gcp=off→logs adds the metadata emulator) AND
+    # overlay/env-only changes (llm=off→record flips TANGIBLE_LLM_MODE) both count. Best-effort +
+    # already-up-only; see stack.reconcile_posture. `reconcile=False` lets the TUI apply the file
+    # FIRST (instant button highlight) then run the slow compose reconcile off the UI thread via
+    # `reconcile_stack`. The supervisor's expiry passes it too, and never reconciles: compose in
+    # the tick can outlast the heartbeat, so it records the lapse instead (record_stack_lapse).
+    if reconcile:
+        reconcile_stack(prev_posture, new_posture, sink=reconcile_sink)
+    return {
+        "mode": mode,
+        "expires": expires,
+        "prev_posture": prev_posture,
+        "new_posture": new_posture,
+        # kept for display convenience (the TUI's notify line)
+        "prev_profiles": prev_posture["env"].get("COMPOSE_PROFILES", ""),
+        "new_profiles": new_posture["env"].get("COMPOSE_PROFILES", ""),
+    }
+
+
+def _write_posture(
+    updates: dict[str, str], ttl: int | None, force: bool
+) -> tuple[dict, dict, dict]:
+    """:func:`set_mode`'s read, change and write of the posture file (+ mirror), under
+    :func:`_posture_lock`. Returns the new mode and expiries, and the posture signature as
+    written before."""
     emergency_rungs = emergency()
 
     state = read(apply_expiry=True, settle=False)
@@ -455,27 +489,21 @@ def set_mode(
     # re-dirty a clean checkout — the supervisor seeds the mirror within a tick of a box-up.
     if config.mirror_file().exists() or config.active_worktree() in up_worktrees():
         write_mirror(mode, expires, daemon_status(mode), generation=generation)
-    new_posture = posture_signature(mode)
-    # set_mode is the single host-side choke point every posture change routes through (CLI + TUI +
-    # the supervisor's TTL expiry), so it's where the running stack is reconciled to the new
-    # posture — whenever the posture SIGNATURE (derived env incl. COMPOSE_PROFILES, plus the
-    # overlay -f list) changed: profile toggles (gcp=off→logs adds the metadata emulator) AND
-    # overlay/env-only changes (llm=off→record flips TANGIBLE_LLM_MODE) both count. Best-effort +
-    # already-up-only; see stack.reconcile_posture. `reconcile=False` lets the TUI apply the file
-    # FIRST (instant button highlight) then run the slow compose reconcile off the UI thread via
-    # `reconcile_stack`. The supervisor's expiry passes it too, and never reconciles: compose in
-    # the tick can outlast the heartbeat, so it records the lapse instead (record_stack_lapse).
-    if reconcile:
-        reconcile_stack(prev_posture, new_posture, sink=reconcile_sink)
-    return {
-        "mode": mode,
-        "expires": expires,
-        "prev_posture": prev_posture,
-        "new_posture": new_posture,
-        # kept for display convenience (the TUI's notify line)
-        "prev_profiles": prev_posture["env"].get("COMPOSE_PROFILES", ""),
-        "new_profiles": new_posture["env"].get("COMPOSE_PROFILES", ""),
-    }
+    return mode, expires, prev_posture
+
+
+@contextlib.contextmanager
+def _posture_lock() -> Iterator[None]:
+    """Held around :func:`_write_posture` and nothing slower. Its own lock file beside the
+    posture file, so it never meets :func:`_lapse_lock`. Host only."""
+    path = config.mode_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path.with_name(path.name + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def posture_signature(mode: dict) -> dict:

@@ -16,3 +16,7 @@ bump: patch
   the posture, which a read in the gap above could miscount, and a record from an earlier flip (a
   switch turned off and on again within a tick) no longer counts. With a supervisor still running
   older code, the launch counts writes as before.
+- **Two mode changes at once no longer undo each other.** A `fy mode` (or a TUI toggle) landing
+  while the supervisor wrote back a lapsed time limit could lose one of the two changes, as each
+  read the posture before the other wrote it. Posture writes now take turns, so each starts from the
+  last one's result and gets a generation of its own.

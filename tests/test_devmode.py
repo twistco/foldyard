@@ -4,9 +4,11 @@ derivation, and the per-mode daemon specs. State I/O is isolated to a tmp dir vi
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import subprocess
+import threading
 import time
 from datetime import timedelta
 from pathlib import Path
@@ -530,6 +532,39 @@ def test_every_posture_write_stamps_the_next_generation(isolated_state, monkeypa
     assert json.loads(isolated_state["mirror"].read_text())["generation"] == 2
     monkeypatch.setattr(devmode, "in_box", lambda: True)
     assert devmode.read()["generation"] == 2
+
+
+def test_two_posture_writes_at_once_keep_both_changes_and_a_generation_each(
+    isolated_state, monkeypatch
+):
+    # `fy mode` and the supervisor's time-limit expiry are separate processes, each reading the
+    # posture, changing it and writing it back. Here the first pauses between its read and its
+    # write while the second runs: unserialised, the second's change is lost to the first's
+    # write, and both stamp the same generation, which then names two flips.
+    real, paused = devmode.registry, []
+
+    class _Pausing:
+        def __getattr__(self, name):
+            return getattr(real(), name)
+
+        def mode_issues(self, mode, **kw):
+            if not paused:
+                paused.append(True)
+                run = contextvars.copy_context().run  # the bound config rides along
+                second = threading.Thread(target=run, args=(devmode.set_mode, {"gcp": "logs"}))
+                second.start()
+                second.join(timeout=0.3)  # unserialised it's done by now; serialised it waits
+                pending.append(second)
+            return real().mode_issues(mode, **kw)
+
+    pending: list[threading.Thread] = []
+    monkeypatch.setattr(devmode, "registry", _Pausing)
+    devmode.set_mode({"github": "on"})
+    pending[0].join(timeout=5)
+    assert not pending[0].is_alive()
+    state = devmode.read()
+    assert (state["mode"]["github"], state["mode"]["gcp"]) == ("on", "logs")
+    assert state["generation"] == 2
 
 
 @pytest.mark.parametrize("planted", ["9", True, 1.5, None, [3]])

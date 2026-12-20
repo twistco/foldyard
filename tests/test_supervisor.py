@@ -744,6 +744,29 @@ def test_the_mirror_carries_the_mode_as_it_stands_when_written(monkeypatch, tmp_
     assert record == _ALL_APPLIED  # what the tick applied, at the generation it began with
 
 
+def test_the_mirror_a_supervisor_leaves_on_the_way_out_keeps_its_generation(monkeypatch, tmp_path):
+    # Shutting down rewrites each up box's mirror to say its daemons are down. Like every other
+    # mirror write it names the flip of the posture it shows, so the box never reads generation 0.
+    written: list[dict] = []
+    monkeypatch.setattr(supervisor, "_publish_blocked", lambda blocked, labels: None)
+    monkeypatch.setattr(supervisor.config, "supervisor_ready_file", lambda: tmp_path / "ready")
+    monkeypatch.setattr(supervisor.devmode, "up_worktrees", lambda: [""])
+    monkeypatch.setattr(supervisor.devmode, "worktree_config", _fake_cfg)
+    monkeypatch.setattr(
+        supervisor.devmode,
+        "read",
+        lambda: {"mode": {"github": "on"}, "expires": {}, "generation": 5},
+    )
+    monkeypatch.setattr(supervisor.devmode, "daemon_status", lambda mode: {})
+    monkeypatch.setattr(
+        supervisor.devmode,
+        "write_mirror",
+        lambda mode, expires, daemons, *a, **kw: written.append({"mode": mode, **kw}),
+    )
+    supervisor._shut_down({})
+    assert written == [{"mode": {"github": "on"}, "generation": 5}]
+
+
 def test_a_refused_engine_leaves_the_supervisor_in_charge(monkeypatch):
     # `[engine] cli = "docker"` is one adopted line a box can propose, and podman can leave PATH.
     # The tick asks the engine, and the supervisor is all that expires a mode or stops a daemon: if
