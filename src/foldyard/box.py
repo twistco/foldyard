@@ -1804,13 +1804,30 @@ def _mirror_written() -> str | None:
     return devmode.read()["written"]
 
 
-def _await_proxy() -> None:
+def _applied() -> dict | None:
+    """The switch levels the host supervisor has applied, as the mirror carries them; None when it
+    carries no record (a supervisor still running code from before the record existed)."""
+    from . import devmode
+
+    record = devmode.read()["applied"]
+    levels = record.get("mode") if isinstance(record, dict) else None
+    return levels if isinstance(levels, dict) else None
+
+
+def _await_proxy(axis: str, level: str) -> None:
     """After the flip: `fy mode` writes the mirror at once, but the proxy only learns on the
-    supervisor's next tick — which writes the mirror BEFORE the proxy's live settings. Two mirror
-    writes past the flip mean a whole tick has applied it. Bounded, so a stalled supervisor delays
-    the launch rather than hanging it."""
-    seen = [_mirror_written()]
+    supervisor's next tick. The supervisor records a switch as applied once its daemon is up and
+    holds its settings, and the mirror carries that record: wait until it shows ``axis`` at
+    ``level``. A supervisor from before the record: two mirror writes past the flip mean a whole
+    tick has applied it. Bounded, so a stalled supervisor delays the launch rather than hanging
+    it."""
     deadline = time.monotonic() + _CATCH_UP_S
+    if (applied := _applied()) is not None:
+        while applied.get(axis) != level and time.monotonic() < deadline:
+            time.sleep(_POLL_S / 4)
+            applied = _applied() or {}
+        return
+    seen = [_mirror_written()]
     while len(seen) < 3 and time.monotonic() < deadline:
         time.sleep(_POLL_S / 4)
         stamp = _mirror_written()
@@ -1835,13 +1852,13 @@ def _await_credential(axis: str, agent: str, keyless_kind: str) -> bool:
         return True
     _err("  Waiting for it… (Enter launches anyway, Ctrl-C cancels)")
     try:
-        while _mode_of(axis) == "off":
+        while (level := _mode_of(axis)) == "off":
             ready, _, _ = select.select([sys.stdin], [], [], _POLL_S)
             if ready:
                 sys.stdin.readline()
                 return True
-        _err(f"✓ {axis}=on — launching {agent} once the proxy has it…")
-        _await_proxy()
+        _err(f"✓ {axis}={level} — launching {agent} once the proxy has it…")
+        _await_proxy(axis, level)
     except KeyboardInterrupt:
         _err("")
         return False

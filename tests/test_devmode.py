@@ -468,6 +468,97 @@ def test_box_reads_mirror_not_auth(isolated_state, monkeypatch):
     assert devmode.read()["mode"]["gcp"] == "logs"
 
 
+# ── the mirror over virtiofs: a name the host renames over reads as MISSING in the guest ────────
+# until the guest's cached entry times out (~1 s on vz, 5 s on libkrun: libkrun#888), and the
+# supervisor renames the mirror over every tick. link(2) looks its target up afresh and then fails
+# without creating anything — the git shim's `ln -dT / <name>` (fy_relookup).
+
+
+def test_the_box_looks_the_mirror_up_afresh_before_reading_it(isolated_state, monkeypatch):
+    # The fake link stands in for the server: only a fresh lookup finds the replaced file, so the
+    # read sees the posture only if the relookup came FIRST.
+    mirror = isolated_state["mirror"]
+    calls: list = []
+
+    def fresh_lookup(src, dst):
+        calls.append((src, Path(dst)))
+        mirror.write_text(json.dumps({"github": "on", "written": "w"}))
+        raise FileExistsError(dst)
+
+    monkeypatch.setattr(devmode, "in_box", lambda: True)
+    monkeypatch.setattr(devmode.os, "link", fresh_lookup)
+    state = devmode.read()
+    assert calls == [("/", mirror)]
+    assert state["written"] == "w" and state["mode"]["github"] == "on"
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [FileExistsError("exists"), PermissionError("a directory"), OSError(18, "cross-device")],
+)
+def test_the_relookup_swallows_every_refusal(isolated_state, monkeypatch, refusal):
+    # EEXIST, EPERM (a directory is never linked) or EXDEV ("/" is another mount): each is the
+    # expected end of the lookup, never an error for the reader.
+    isolated_state["mirror"].write_text(json.dumps({"written": "w"}))
+
+    def refuse(src, dst):
+        raise refusal
+
+    monkeypatch.setattr(devmode, "in_box", lambda: True)
+    monkeypatch.setattr(devmode.os, "link", refuse)
+    assert devmode.read()["written"] == "w"
+
+
+def test_the_host_reads_its_own_file_without_a_relookup(isolated_state, monkeypatch):
+    calls: list = []
+    monkeypatch.setattr(devmode.os, "link", lambda src, dst: calls.append(dst))
+    devmode.read()
+    assert calls == []
+
+
+# ── what the supervisor has APPLIED: the handshake a launch waits on ────────────────────────────
+
+
+def test_write_applied_keeps_the_record_on_the_host(isolated_state):
+    assert devmode.applied() is None  # nothing recorded yet
+    assert devmode.write_applied({"github": "on"}) is True
+    assert devmode.applied() == {"github": "on"}
+    assert config.applied_file().parent == config.posture_dir()  # host state, never the mount
+
+
+def test_write_applied_rewrites_only_on_change(isolated_state):
+    devmode.write_applied({"github": "on"})
+    first = config.applied_file().read_text()
+    assert devmode.write_applied({"github": "on"}) is False
+    assert config.applied_file().read_text() == first  # its `at` is when the levels took effect
+    assert devmode.write_applied({"github": "off"}) is True
+    assert devmode.applied() == {"github": "off"}
+
+
+def test_the_mirror_carries_the_applied_record(isolated_state, monkeypatch):
+    devmode.write_applied({"github": "on"})
+    devmode.write_mirror({"github": "on"}, {}, {})
+    record = json.loads(isolated_state["mirror"].read_text())["applied"]
+    assert record["mode"] == {"github": "on"} and record["at"]
+
+    monkeypatch.setattr(devmode, "in_box", lambda: True)
+    assert devmode.read()["applied"]["mode"] == {"github": "on"}
+
+
+def test_a_mirror_without_an_applied_record_carries_none(isolated_state, monkeypatch):
+    devmode.write_mirror({"github": "on"}, {}, {})
+    assert "applied" not in json.loads(isolated_state["mirror"].read_text())
+    monkeypatch.setattr(devmode, "in_box", lambda: True)
+    assert devmode.read()["applied"] is None
+
+
+def test_the_host_never_reads_an_applied_record_from_the_mirror(isolated_state):
+    # The box can write the mirror: a record planted there says nothing on your computer.
+    isolated_state["mirror"].write_text(json.dumps({"applied": {"mode": {"github": "on"}}}))
+    assert devmode.applied() is None
+    assert devmode.read()["applied"] is None
+
+
 # ── per-worktree reconcile set (the ONE supervisor serves N worktrees) ──────────────────
 
 

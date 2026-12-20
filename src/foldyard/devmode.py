@@ -184,6 +184,21 @@ def _load(path: Path) -> dict:
         return {}
 
 
+def _relookup(path: Path) -> None:
+    """Make the guest ask the share for ``path`` afresh before it is read. Over virtiofs the guest
+    caches a name's lookup, so a file the HOST renamed over reads as missing until the entry times
+    out: up to ~1 s on Lima's vz, 5 s on libkrun (libkrun#888, the guest dentry's
+    ``entry_timeout``). The supervisor renames the mirror over every tick, so a box polling it hit
+    that gap and read "no posture": every switch at its default and no ``written`` stamp. link(2)
+    looks its target up as a create does, which always asks the server, then fails (EEXIST, EXDEV
+    or EPERM: a directory is never linked) and creates nothing: the git shim's ``ln -dT / <name>``
+    (``fy_relookup``). What remains is the host replacing the file during the read itself."""
+    try:
+        os.link("/", path)
+    except OSError:
+        pass
+
+
 def read(apply_expiry: bool = True, settle: bool = True) -> dict:
     """Current posture from the right source for where we run.
 
@@ -194,7 +209,11 @@ def read(apply_expiry: bool = True, settle: bool = True) -> dict:
     sees a mode the supervisor won't write. ``settle=False`` leaves that to the caller
     (:func:`set_mode`, whose own updates may be what a stranded switch needs).
     """
-    src = config.mirror_file() if in_box() else config.mode_file()
+    if in_box():
+        src = config.mirror_file()
+        _relookup(src)
+    else:
+        src = config.mode_file()
     raw = _load(src)
     rungs = axes()
     defaults = axis_defaults()
@@ -222,6 +241,7 @@ def read(apply_expiry: bool = True, settle: bool = True) -> dict:
         "daemons": raw.get("daemons"),
         "capabilities": raw.get("capabilities"),  # box mirror only; the host reads the state file
         "stack_lapse": raw.get("stack_lapse"),  # box mirror only; see stack_lapse()
+        "applied": raw.get("applied"),  # box mirror only; the host reads applied()
         "source": str(src),
     }
 
@@ -240,9 +260,36 @@ def write_mirror(
     # `fy doctor` can say it too. The host never reads it back from here (stack_lapse).
     if lapse := _load(config.stack_lapse_file()):
         payload["stack_lapse"] = lapse
+    # Likewise a COPY of what the supervisor has applied, so a launch can wait for a flip to reach
+    # the proxy (box._await_proxy). `fy mode` copies the record as it stands: the levels it just
+    # set aren't applied until the supervisor says so.
+    if record := _load(config.applied_file()):
+        payload["applied"] = record
     # On the mount: never through a symlink the box planted there (mountwrite).
     data = (json.dumps(payload, indent=2) + "\n").encode()
     mountwrite.write_file(config.mirror_file(), data, within=config.repo_root())
+
+
+def applied() -> dict[str, str] | None:
+    """The switch levels the supervisor has applied for this worktree (``supervisor.
+    applied_levels``), or None before its first record. Host only: read from the host's state
+    dir, never from the mirror the box can write."""
+    levels = _load(config.applied_file()).get("mode")
+    return levels if isinstance(levels, dict) else None
+
+
+def write_applied(levels: dict[str, str]) -> bool:
+    """Record ``levels`` as applied, when they differ from the record; True when it wrote. ``at``
+    is when they took effect, so an unchanged tick leaves the file alone. The supervisor's, once
+    per tick; host only."""
+    if applied() == levels:
+        return False
+    path = config.applied_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps({"mode": levels, "at": _iso(now())}, indent=2) + "\n")
+    os.replace(tmp, path)
+    return True
 
 
 def missing_secrets(updates: dict[str, str]) -> list:
