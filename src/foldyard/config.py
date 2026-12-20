@@ -3509,8 +3509,9 @@ def stack_lapse_file() -> Path:
 
 
 def applied_file() -> Path:
-    """This worktree's record of the switch levels the supervisor has APPLIED — each switch's
-    daemon up and holding its settings (``supervisor.applied_levels``). Written by the supervisor
+    """This worktree's record of what the supervisor has APPLIED — per switch, the level and the
+    posture generation it took effect at, its daemon up and holding its settings
+    (``supervisor.applied_record``). Written by the supervisor
     only; the box reads the copy :func:`foldyard.devmode.write_mirror` puts in the mirror, which
     is what a keyless launch waits on after a flip (``box._await_proxy``)."""
     return posture_dir() / "applied.json"

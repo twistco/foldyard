@@ -407,6 +407,10 @@ def every_checkout_adopted(monkeypatch):
     monkeypatch.setattr(supervisor, "_report_config_drift", lambda wt, cfg: True)
 
 
+# What the reconcile tests' stubbed `devmode.read` returns where the posture itself doesn't matter.
+_NO_POSTURE = {"mode": {}, "expires": {}, "generation": 0}
+
+
 def _fake_cfg(wt: str) -> supervisor.config.Config:
     """A real but empty ``config.Config`` for the reconcile tests (the tick binds it and asks the
     registry for the axis→daemon map, so a bare namespace no longer does). The tick also asks
@@ -475,7 +479,7 @@ def test_reconcile_once_unions_selected_worktree_daemons(monkeypatch, tmp_path):
         lambda mode: desired[supervisor.config.active_worktree()],
     )
     monkeypatch.setattr(supervisor.devmode, "env_defaults", lambda mode: {})
-    monkeypatch.setattr(supervisor.devmode, "read", lambda: {"mode": {}, "expires": {}})
+    monkeypatch.setattr(supervisor.devmode, "read", lambda: _NO_POSTURE)
     monkeypatch.setattr(supervisor.devmode, "daemon_status", lambda mode: {})
     monkeypatch.setattr(supervisor.devmode, "write_mirror", lambda *a, **k: None)
     monkeypatch.setattr(supervisor, "Child", FakeChild)
@@ -590,13 +594,26 @@ def test_reconcile_serves_main_daemons_but_writes_no_mirror_when_nothing_is_up(m
 # ── what the supervisor has APPLIED: the record a launch in the box waits on ────────────────────
 
 
-def test_applied_levels_take_a_switch_only_once_it_has_settled():
+def test_a_record_takes_a_switch_only_once_it_has_settled():
     mode = {"claude": "on", "codex": "on", "github": "on"}
-    previous = {"claude": "off", "codex": "off"}
-    settled = {"claude"}
-    # claude settled: its new level. codex not: still what was applied before. github not, and
-    # never applied: no claim at all (absent reads as "not yet" to the box).
-    assert supervisor.applied_levels(mode, previous, settled) == {"claude": "on", "codex": "off"}
+    previous = {"mode": {"claude": "off", "codex": "off"}, "generation": {"claude": 2, "codex": 2}}
+    # claude settled: its new level, at this tick's generation. codex not: still what was applied
+    # before, at ITS generation. github not, and never applied: no claim at all (absent reads as
+    # "not yet" to the box).
+    assert supervisor.applied_record(mode, 5, previous, {"claude"}) == {
+        "mode": {"claude": "on", "codex": "off"},
+        "generation": {"claude": 5, "codex": 2},
+    }
+
+
+def test_a_record_from_a_later_generation_than_the_posture_is_dropped():
+    # The posture file was reset (deleted, a fresh state dir), so generations start again: a kept
+    # claim from the old numbering would acknowledge flips it never saw.
+    previous = {"mode": {"claude": "on"}, "generation": {"claude": 40}}
+    assert supervisor.applied_record({"claude": "on"}, 1, previous, set()) == {
+        "mode": {},
+        "generation": {},
+    }
 
 
 class _TickChild:
@@ -639,16 +656,31 @@ def _applied_tick(monkeypatch, tmp_path, *, requires=(), live_path=None, now_mod
         events.append(("sync", name))
         return real_sync(name, spec, running=running)
 
-    def mirror(mode, expires, daemons, capabilities=None):
-        events.append(("mirror", dict(mode), supervisor.devmode.applied()))
+    def mirror(mode, expires, daemons, capabilities=None, generation=None):
+        events.append(("mirror", dict(mode), supervisor.devmode.applied(), generation))
 
-    state = {"mode": now_mode or mode, "expires": {}, "written": None, "daemons": None}
+    def generation():
+        events.append(("generation",))
+        return 7
+
+    def expire():
+        events.append(("expire",))
+        return dict(mode)
+
+    state = {
+        "mode": now_mode or mode,
+        "expires": {},
+        "written": None,
+        "daemons": None,
+        "generation": 9 if now_mode else 7,
+    }
     monkeypatch.setattr(supervisor, "_stamp_heartbeat", lambda: None)
     monkeypatch.setattr(supervisor.allowlist, "sweep", lambda: None)
     monkeypatch.setattr(supervisor.githeal, "sweep", lambda log: None)
     monkeypatch.setattr(supervisor.devmode, "up_worktrees", lambda: [""])
     monkeypatch.setattr(supervisor.devmode, "worktree_config", _fake_cfg)
-    monkeypatch.setattr(supervisor, "expire_user_modes", lambda: dict(mode))
+    monkeypatch.setattr(supervisor, "expire_user_modes", expire)
+    monkeypatch.setattr(supervisor.devmode, "generation", generation)
     monkeypatch.setattr(supervisor.devmode, "read", lambda *a, **k: state)
     monkeypatch.setattr(supervisor.devmode, "desired_daemons", lambda mode: spec)
     monkeypatch.setattr(supervisor.devmode, "env_defaults", lambda mode: {})
@@ -662,32 +694,43 @@ def _applied_tick(monkeypatch, tmp_path, *, requires=(), live_path=None, now_mod
     return events
 
 
+_ALL_APPLIED = {"mode": {"claude": "on", "github": "on"}, "generation": {"claude": 7, "github": 7}}
+
+
 def test_the_tick_records_a_switch_once_its_daemon_has_its_settings(monkeypatch, tmp_path):
     events = _applied_tick(monkeypatch, tmp_path)
     supervisor.reconcile_once({}, {})
-    assert supervisor.devmode.applied() == {"claude": "on", "github": "on"}
-    # The mirror goes out AFTER the proxy's live settings, carrying the record from this tick —
-    # so "applied" in the box means the proxy already has it, not "on the next tick".
-    assert [e[0] for e in events] == ["sync", "mirror"]
-    assert events[-1][2] == {"claude": "on", "github": "on"}
+    assert supervisor.devmode.applied() == _ALL_APPLIED
+    # The generation is read BEFORE the mode the tick reconciles, so the record can only claim an
+    # older flip than it applied, never a newer one. The mirror goes out AFTER the proxy's live
+    # settings, carrying this tick's record, so "applied" in the box means the proxy has it.
+    assert [e[0] for e in events] == ["generation", "expire", "sync", "mirror"]
+    assert events[-1][2] == _ALL_APPLIED and events[-1][3] == 7
+
+
+_BEFORE = {"mode": {"claude": "off", "github": "off"}, "generation": {"claude": 6, "github": 6}}
+_CLAUDE_HELD_BACK = {
+    "mode": {"claude": "off", "github": "on"},
+    "generation": {"claude": 6, "github": 7},
+}
 
 
 def test_a_blocked_daemon_holds_its_switch_back(monkeypatch, tmp_path):
     monkeypatch.delenv("FY_TEST_NEVER_SET", raising=False)
     events = _applied_tick(monkeypatch, tmp_path, requires=["FY_TEST_NEVER_SET"])
-    supervisor.devmode.write_applied({"claude": "off", "github": "off"})
+    supervisor.devmode.write_applied(_BEFORE)
     supervisor.reconcile_once({}, {})
     # claude waits on a proxy that can't start; github has no daemon, so it applies at once.
-    assert supervisor.devmode.applied() == {"claude": "off", "github": "on"}
+    assert supervisor.devmode.applied() == _CLAUDE_HELD_BACK
     assert events[-1][0] == "mirror"  # the heartbeat still goes out
 
 
 def test_live_settings_that_could_not_be_written_hold_the_switch_back(monkeypatch, tmp_path):
     (tmp_path / "blocker").write_text("a file where the settings dir should be")
     _applied_tick(monkeypatch, tmp_path, live_path=tmp_path / "blocker" / "live.json")
-    supervisor.devmode.write_applied({"claude": "off", "github": "off"})
+    supervisor.devmode.write_applied(_BEFORE)
     supervisor.reconcile_once({}, {})
-    assert supervisor.devmode.applied() == {"claude": "off", "github": "on"}
+    assert supervisor.devmode.applied() == _CLAUDE_HELD_BACK
 
 
 def test_the_mirror_carries_the_mode_as_it_stands_when_written(monkeypatch, tmp_path):
@@ -696,9 +739,9 @@ def test_the_mirror_carries_the_mode_as_it_stands_when_written(monkeypatch, tmp_
     # with. The record still says what the tick applied.
     events = _applied_tick(monkeypatch, tmp_path, now_mode={"claude": "off", "github": "on"})
     supervisor.reconcile_once({}, {})
-    (_, written_mode, record) = events[-1]
-    assert written_mode == {"claude": "off", "github": "on"}
-    assert record == {"claude": "on", "github": "on"}
+    (_, written_mode, record, generation) = events[-1]
+    assert written_mode == {"claude": "off", "github": "on"} and generation == 9  # the flip's
+    assert record == _ALL_APPLIED  # what the tick applied, at the generation it began with
 
 
 def test_a_refused_engine_leaves_the_supervisor_in_charge(monkeypatch):
@@ -1255,7 +1298,7 @@ def test_reconcile_launches_the_proxy_once_host_env_gains_its_required_token(mon
     monkeypatch.setattr(supervisor, "expire_user_modes", lambda: {"claude": "on"})
     monkeypatch.setattr(supervisor.devmode, "desired_daemons", lambda mode: {"egress-proxy": spec})
     monkeypatch.setattr(supervisor.devmode, "env_defaults", lambda mode: {})
-    monkeypatch.setattr(supervisor.devmode, "read", lambda: {"mode": {}, "expires": {}})
+    monkeypatch.setattr(supervisor.devmode, "read", lambda: _NO_POSTURE)
     monkeypatch.setattr(supervisor.devmode, "daemon_status", lambda mode: {})
     monkeypatch.setattr(supervisor.devmode, "write_mirror", lambda *a, **k: None)
     monkeypatch.setattr(supervisor, "Child", FakeChild)
@@ -1913,7 +1956,7 @@ def test_reconcile_once_notifies_lapse_then_heals_with_a_restart(monkeypatch, tm
     monkeypatch.setattr(supervisor, "expire_user_modes", lambda: {"gcp": "sa"})
     monkeypatch.setattr(supervisor.devmode, "desired_daemons", lambda mode: {})
     monkeypatch.setattr(supervisor.devmode, "env_defaults", lambda mode: {})
-    monkeypatch.setattr(supervisor.devmode, "read", lambda: {"mode": {}, "expires": {}})
+    monkeypatch.setattr(supervisor.devmode, "read", lambda: _NO_POSTURE)
     monkeypatch.setattr(supervisor.devmode, "daemon_status", lambda mode: {})
     monkeypatch.setattr(supervisor.devmode, "write_mirror", lambda *a, **k: None)
     monkeypatch.setattr(supervisor, "log", lambda _m: None)
@@ -2911,7 +2954,7 @@ def test_a_posture_change_rewrites_the_live_file_and_keeps_the_proxy(monkeypatch
     monkeypatch.setattr(supervisor, "expire_user_modes", lambda: {})
     monkeypatch.setattr(supervisor.devmode, "desired_daemons", desired)
     monkeypatch.setattr(supervisor.devmode, "env_defaults", lambda mode: {})
-    monkeypatch.setattr(supervisor.devmode, "read", lambda: {"mode": {}, "expires": {}})
+    monkeypatch.setattr(supervisor.devmode, "read", lambda: _NO_POSTURE)
     monkeypatch.setattr(supervisor.devmode, "daemon_status", lambda mode: {})
     monkeypatch.setattr(supervisor.devmode, "write_mirror", lambda *a, **k: None)
     monkeypatch.setattr(supervisor, "Child", FakeChild)

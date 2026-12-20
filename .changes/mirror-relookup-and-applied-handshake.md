@@ -10,7 +10,9 @@ bump: patch
   the supervisor stale. The box now looks the file up afresh before reading it, as the git shim
   already does for refs.
 - **A keyless `fy claude` or `fy codex` launched just after a switch is turned on now waits until
-  the proxy has it.** The supervisor records each switch as applied once its daemon is up and holds
-  its settings, and the box waits for that record instead of counting writes to its copy of the
-  posture, which a read in the gap above could miscount. With a supervisor still running older code,
-  the launch counts writes as before.
+  the proxy has it.** Every posture write now carries a generation number, and the supervisor
+  records each switch as applied, at the generation it took effect, once its daemon is up and holds
+  its settings. The box waits for a record of this flip instead of counting writes to its copy of
+  the posture, which a read in the gap above could miscount, and a record from an earlier flip (a
+  switch turned off and on again within a tick) no longer counts. With a supervisor still running
+  older code, the launch counts writes as before.

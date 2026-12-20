@@ -337,7 +337,7 @@ class ModeStateModel(RuleBasedStateMachine):
         up = sorted(self.up)
         processed = up or [""]  # reconcile_once's loop: up boxes, or the main fallback
         capabilities: dict[str, dict] = {}
-        reconciled: dict = {}  # worktree → (its config, its mode): the end-of-tick mirror pass
+        reconciled: dict = {}  # worktree → (config, mode, generation): the end-of-tick mirrors
         merged_by_wt: dict[str, dict[str, bool]] = {}
         notes_before = len(self.notifications)
 
@@ -351,9 +351,10 @@ class ModeStateModel(RuleBasedStateMachine):
 
             # ── the real per-worktree slice, exactly as reconcile_once runs it ────────
             with config.using(self._cfgs[wt]):
+                generation = devmode.generation()  # before the mode, as the real tick reads it
                 mode = supervisor.expire_user_modes()
                 capabilities[wt] = supervisor.run_capability_probes(wt, mode)
-                reconciled[wt] = (self._cfgs[wt], mode)
+                reconciled[wt] = (self._cfgs[wt], mode, generation)
                 # Expiry lands coherent + durable, per checkout.
                 assert mode == expected_mode
                 durable = devmode.read(apply_expiry=False)

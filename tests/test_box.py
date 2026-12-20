@@ -2280,10 +2280,11 @@ def gate(monkeypatch, tmp_path):
         clock=[0.0],
         applied=None,  # None: a supervisor from before the handshake (no record in the mirror)
         applied_reads=0,
+        generation=3,  # the generation the mirror shows with each level read
     )
 
-    def mode_of(axis):
-        return ns.modes.pop(0) if len(ns.modes) > 1 else ns.modes[0]
+    def posture(axis):
+        return (ns.modes.pop(0) if len(ns.modes) > 1 else ns.modes[0]), ns.generation
 
     def fake_select(r, w, x, timeout):
         ns.polls += 1
@@ -2309,7 +2310,7 @@ def gate(monkeypatch, tmp_path):
         ns.clock[0] += 1.0
         return ns.clock[0]
 
-    monkeypatch.setattr(box, "_mode_of", mode_of)
+    monkeypatch.setattr(box, "_posture", posture)
     monkeypatch.setattr(box, "_mirror_written", mirror_written)
     monkeypatch.setattr(box, "_applied", applied)
     monkeypatch.setattr(box.time, "monotonic", monotonic)
@@ -2370,17 +2371,34 @@ def test_launch_off_at_a_terminal_waits_for_the_host_to_switch_it_on(
     assert "Waiting" in err and f"{agent}=on" in err
 
 
+def _record(level: str, generation: int) -> dict:
+    return {"mode": {"claude": level}, "generation": {"claude": generation}}
+
+
 def test_launch_after_the_flip_waits_until_the_supervisor_has_applied_it(gate):
     # `fy mode` writes the mirror at once, but the proxy learns on the supervisor's next tick. The
-    # supervisor records what it has applied (its daemons up, the proxy's live settings written)
-    # and the mirror carries it: the launch waits for THAT, not for some number of writes.
+    # supervisor records what it has applied (its daemons up, the proxy's live settings written),
+    # per switch and at the posture's generation, and the mirror carries it: the launch waits for
+    # THAT, not for some number of writes.
     gate.tty = True
     gate.modes = ["off", "on"]
-    gate.applied = [{"claude": "off"}, {"claude": "off"}, {"claude": "on"}]
+    gate.applied = [_record("off", 2), _record("off", 2), _record("on", 3)]
     gate.stamps = ["flip"]  # no supervisor write is counted: the record alone releases it
     _launch("claude")
-    assert gate.execed and gate.applied == [{"claude": "on"}]
+    assert gate.execed and gate.applied == [_record("on", 3)]
     assert gate.clock[0] < box._CATCH_UP_S  # released by the record, not by the deadline
+
+
+def test_a_record_from_before_the_flip_does_not_release_the_launch(gate):
+    # Turned off, then on again within one tick: the tick that wrote the proxy's OFF settings
+    # hasn't published yet, so the mirror `fy mode` writes still carries the earlier `on` record.
+    # Its level matches; its generation (1) is older than the flip's (3), so it isn't this flip.
+    gate.tty = True
+    gate.modes = ["off", "on"]
+    gate.applied = [_record("on", 1), _record("on", 1), _record("off", 2), _record("on", 3)]
+    _launch("claude")
+    assert gate.execed and gate.applied == [_record("on", 3)]  # released by the fresh record
+    assert gate.clock[0] < box._CATCH_UP_S
 
 
 def test_supervisor_writes_alone_no_longer_release_the_launch(gate):
@@ -2388,7 +2406,7 @@ def test_supervisor_writes_alone_no_longer_release_the_launch(gate):
     # settings write that failed) are not "the proxy has it". Bounded all the same.
     gate.tty = True
     gate.modes = ["off", "on"]
-    gate.applied = [{"claude": "off"}]  # stamps: every read a fresh write (the fixture default)
+    gate.applied = [_record("off", 2)]  # stamps: every read a fresh write (the fixture default)
     _launch("claude")
     assert gate.execed and gate.applied_reads > 3 and gate.clock[0] >= box._CATCH_UP_S
 

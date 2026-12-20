@@ -199,6 +199,20 @@ def _relookup(path: Path) -> None:
         pass
 
 
+def _generation_of(raw: dict) -> int:
+    """The posture's generation in a parsed posture file or mirror: a count every posture write
+    (:func:`set_mode`) moves on by one, so a record of what the supervisor applied can say WHICH
+    flip it acknowledges, not just which level (``supervisor.applied_record``). 0 before the first
+    write, and for anything that isn't a whole number (the mirror is box-writable)."""
+    value = raw.get("generation")
+    return value if type(value) is int else 0
+
+
+def generation() -> int:
+    """This worktree's posture generation, from the authoritative file. Host only."""
+    return _generation_of(_load(config.mode_file()))
+
+
 def read(apply_expiry: bool = True, settle: bool = True) -> dict:
     """Current posture from the right source for where we run.
 
@@ -242,20 +256,29 @@ def read(apply_expiry: bool = True, settle: bool = True) -> dict:
         "capabilities": raw.get("capabilities"),  # box mirror only; the host reads the state file
         "stack_lapse": raw.get("stack_lapse"),  # box mirror only; see stack_lapse()
         "applied": raw.get("applied"),  # box mirror only; the host reads applied()
+        "generation": _generation_of(raw),
         "source": str(src),
     }
 
 
 def write_mirror(
-    mode: dict, expires: dict, daemons: dict | None, capabilities: dict | None = None
+    mode: dict,
+    expires: dict,
+    daemons: dict | None,
+    capabilities: dict | None = None,
+    generation: int | None = None,
 ) -> None:
     """The informational copy on the shared mount, for box sessions. Host only. ``capabilities``
     is the supervisor's probe results for THIS worktree (axis → {ok, detail, checked}) so an
     in-box ``fy mode`` can render a DEGRADED axis; callers without probe results (``fy mode``
-    itself) pass None and the mirror simply carries no capability claim until the next tick."""
+    itself) pass None and the mirror simply carries no capability claim until the next tick.
+    ``generation`` is that of ``mode``, read with it: what a launch names as the flip it waits
+    for (box._await_proxy)."""
     payload = {**mode, "expires": expires, "written": _iso(now()), "daemons": daemons or {}}
     if capabilities is not None:
         payload["capabilities"] = capabilities
+    if generation is not None:
+        payload["generation"] = generation
     # A COPY of the host's record of a lapse the running stack hasn't caught up with, so the box's
     # `fy doctor` can say it too. The host never reads it back from here (stack_lapse).
     if lapse := _load(config.stack_lapse_file()):
@@ -270,24 +293,29 @@ def write_mirror(
     mountwrite.write_file(config.mirror_file(), data, within=config.repo_root())
 
 
-def applied() -> dict[str, str] | None:
-    """The switch levels the supervisor has applied for this worktree (``supervisor.
-    applied_levels``), or None before its first record. Host only: read from the host's state
-    dir, never from the mirror the box can write."""
-    levels = _load(config.applied_file()).get("mode")
-    return levels if isinstance(levels, dict) else None
+def applied() -> dict | None:
+    """What the supervisor has applied for this worktree (``supervisor.applied_record``):
+    ``{"mode": {switch: level}, "generation": {switch: n}}``, or None before its first record (or
+    for a file that isn't one). Host only: read from the host's state dir, never from the mirror
+    the box can write."""
+    raw = _load(config.applied_file())
+    record = raw if isinstance(raw, dict) else {}
+    levels, generations = record.get("mode"), record.get("generation")
+    if not isinstance(levels, dict) or not isinstance(generations, dict):
+        return None
+    return {"mode": levels, "generation": generations}
 
 
-def write_applied(levels: dict[str, str]) -> bool:
-    """Record ``levels`` as applied, when they differ from the record; True when it wrote. ``at``
-    is when they took effect, so an unchanged tick leaves the file alone. The supervisor's, once
-    per tick; host only."""
-    if applied() == levels:
+def write_applied(record: dict) -> bool:
+    """Store ``record`` as what is applied, when it differs from the stored one; True when it
+    wrote. ``at`` is when it took effect, so an unchanged tick leaves the file alone. The
+    supervisor's, once per tick; host only."""
+    if applied() == record:
         return False
     path = config.applied_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps({"mode": levels, "at": _iso(now())}, indent=2) + "\n")
+    tmp.write_text(json.dumps({**record, "at": _iso(now())}, indent=2) + "\n")
     os.replace(tmp, path)
     return True
 
@@ -416,12 +444,17 @@ def set_mode(
 
     auth_file = config.mode_file()
     auth_file.parent.mkdir(parents=True, exist_ok=True)
-    auth_file.write_text(json.dumps({**mode, "expires": expires}, indent=2) + "\n")
+    # Every write moves the generation on, so the supervisor's record can say which flip it has
+    # applied, and a launch never mistakes an earlier flip's record for this one's.
+    generation = state["generation"] + 1
+    auth_file.write_text(
+        json.dumps({**mode, "expires": expires, "generation": generation}, indent=2) + "\n"
+    )
     # Refresh an existing mirror, but CREATE one only while this checkout's box is up: `fy mode`
     # (and the supervisor's TTL expiry, which lands here) against a fully-down project must not
     # re-dirty a clean checkout — the supervisor seeds the mirror within a tick of a box-up.
     if config.mirror_file().exists() or config.active_worktree() in up_worktrees():
-        write_mirror(mode, expires, daemon_status(mode))
+        write_mirror(mode, expires, daemon_status(mode), generation=generation)
     new_posture = posture_signature(mode)
     # set_mode is the single host-side choke point every posture change routes through (CLI + TUI +
     # the supervisor's TTL expiry), so it's where the running stack is reconciled to the new

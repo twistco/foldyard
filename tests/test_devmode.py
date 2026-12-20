@@ -516,33 +516,75 @@ def test_the_host_reads_its_own_file_without_a_relookup(isolated_state, monkeypa
     assert calls == []
 
 
+# ── the posture's GENERATION: which flip a record acknowledges ──────────────────────────────────
+
+
+def test_every_posture_write_stamps_the_next_generation(isolated_state, monkeypatch):
+    monkeypatch.setattr(devmode, "up_worktrees", lambda: [""])
+    assert devmode.read()["generation"] == 0 and devmode.generation() == 0  # nothing written yet
+    devmode.set_mode({"github": "on"})
+    assert devmode.read()["generation"] == 1 and devmode.generation() == 1
+    devmode.set_mode({"github": "off"})
+    assert devmode.generation() == 2
+    # The mirror carries the generation of the posture it shows, so a box can name the flip.
+    assert json.loads(isolated_state["mirror"].read_text())["generation"] == 2
+    monkeypatch.setattr(devmode, "in_box", lambda: True)
+    assert devmode.read()["generation"] == 2
+
+
+@pytest.mark.parametrize("planted", ["9", True, 1.5, None, [3]])
+def test_a_generation_that_isnt_a_whole_number_reads_as_none_yet(isolated_state, planted):
+    isolated_state["auth"].write_text(json.dumps({"generation": planted}))
+    assert devmode.read()["generation"] == 0 and devmode.generation() == 0
+
+
+def test_the_mirror_carries_a_generation_only_when_given(isolated_state):
+    devmode.write_mirror({"github": "on"}, {}, {}, generation=4)
+    assert json.loads(isolated_state["mirror"].read_text())["generation"] == 4
+    devmode.write_mirror({"github": "on"}, {}, {})
+    assert "generation" not in json.loads(isolated_state["mirror"].read_text())
+
+
 # ── what the supervisor has APPLIED: the handshake a launch waits on ────────────────────────────
+
+_RECORD = {"mode": {"github": "on"}, "generation": {"github": 3}}
 
 
 def test_write_applied_keeps_the_record_on_the_host(isolated_state):
     assert devmode.applied() is None  # nothing recorded yet
-    assert devmode.write_applied({"github": "on"}) is True
-    assert devmode.applied() == {"github": "on"}
+    assert devmode.write_applied(_RECORD) is True
+    assert devmode.applied() == _RECORD
     assert config.applied_file().parent == config.posture_dir()  # host state, never the mount
 
 
 def test_write_applied_rewrites_only_on_change(isolated_state):
-    devmode.write_applied({"github": "on"})
+    devmode.write_applied(_RECORD)
     first = config.applied_file().read_text()
-    assert devmode.write_applied({"github": "on"}) is False
-    assert config.applied_file().read_text() == first  # its `at` is when the levels took effect
-    assert devmode.write_applied({"github": "off"}) is True
-    assert devmode.applied() == {"github": "off"}
+    assert devmode.write_applied(_RECORD) is False
+    assert config.applied_file().read_text() == first  # its `at` is when the record took effect
+    later = {"mode": {"github": "on"}, "generation": {"github": 4}}  # same level, a later flip
+    assert devmode.write_applied(later) is True
+    assert devmode.applied() == later
+
+
+@pytest.mark.parametrize(
+    "planted", [{"mode": {"github": "on"}}, {"mode": [], "generation": {}}, {"generation": {}}, []]
+)
+def test_a_malformed_record_reads_as_none(isolated_state, planted):
+    config.applied_file().parent.mkdir(parents=True, exist_ok=True)
+    config.applied_file().write_text(json.dumps(planted))
+    assert devmode.applied() is None
 
 
 def test_the_mirror_carries_the_applied_record(isolated_state, monkeypatch):
-    devmode.write_applied({"github": "on"})
+    devmode.write_applied(_RECORD)
     devmode.write_mirror({"github": "on"}, {}, {})
     record = json.loads(isolated_state["mirror"].read_text())["applied"]
-    assert record["mode"] == {"github": "on"} and record["at"]
+    assert record["mode"] == {"github": "on"} and record["generation"] == {"github": 3}
+    assert record["at"]
 
     monkeypatch.setattr(devmode, "in_box", lambda: True)
-    assert devmode.read()["applied"]["mode"] == {"github": "on"}
+    assert devmode.read()["applied"]["generation"] == {"github": 3}
 
 
 def test_a_mirror_without_an_applied_record_carries_none(isolated_state, monkeypatch):
@@ -554,7 +596,7 @@ def test_a_mirror_without_an_applied_record_carries_none(isolated_state, monkeyp
 
 def test_the_host_never_reads_an_applied_record_from_the_mirror(isolated_state):
     # The box can write the mirror: a record planted there says nothing on your computer.
-    isolated_state["mirror"].write_text(json.dumps({"applied": {"mode": {"github": "on"}}}))
+    isolated_state["mirror"].write_text(json.dumps({"applied": _RECORD}))
     assert devmode.applied() is None
     assert devmode.read()["applied"] is None
 
