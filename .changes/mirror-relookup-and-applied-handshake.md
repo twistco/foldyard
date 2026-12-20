@@ -12,5 +12,5 @@ bump: patch
 - **A keyless `fy claude` or `fy codex` launched just after a switch is turned on now waits until
   the proxy has it.** The supervisor records each switch as applied once its daemon is up and holds
   its settings, and the box waits for that record instead of counting writes to its copy of the
-  posture, which a read in the gap above could miscount. With a supervisor still running older
-  code, the launch counts writes as before.
+  posture, which a read in the gap above could miscount. With a supervisor still running older code,
+  the launch counts writes as before.
