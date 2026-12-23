@@ -128,12 +128,13 @@ remain ([ADR-0023](./adrs/0023-no-host-executed-code-from-the-repo-mount.md)):
   one login ([stack](./stack.md#private-images)). Before this, every login on your computer was
   exposed that way. Your own recipes that run `"$ENGINE" compose` or `podman build` aren't
   foldyard's clients: they still send yours.
-- **Repo text that steers the agent.** `[claude].system_prompt` is prepended to every teammate's
-  agent, and `[claude.settings]` / `[codex.config]` are passed to the agent CLI (`--settings` /
-  `-c`), where a `hooks` or `permissions` entry steers it harder than any prompt. This runs in the
-  box, not on your computer, but it is still repo content steering a trusted actor.
-  `fy config widenings` lists all three. They are adopted like the rest of the file — but adopting
-  means a person reading a diff, which is weaker than "can't happen".
+- **Repo text that steers the agent.** `[claude].system_prompt` (and the same key on
+  `[codex]`/`[copilot]`) is prepended to every teammate's agent, and `[claude.settings]` /
+  `[codex.config]` are passed to the agent CLI (`--settings` / `-c`), where a `hooks` or
+  `permissions` entry steers it harder than any prompt. This runs in the box, not on your computer,
+  but it is still repo content steering a trusted actor. `fy config widenings` lists all of them.
+  They are adopted like the rest of the file — but adopting means a person reading a diff, which is
+  weaker than "can't happen".
 
 **Don't resume a box's Claude session with Claude on your computer.** foldyard archives the box's
 sessions into your computer's Claude history for that checkout, so `claude --resume`, `--continue`
