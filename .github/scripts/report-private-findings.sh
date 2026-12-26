@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Files the Claude PR review's private findings (security flaws already on main or released) as
-# private vulnerability reports, skipping any whose fingerprint an existing advisory carries.
+# private vulnerability reports, skipping any whose fingerprint an unpublished advisory carries.
 #
 # The job log is public, so nothing here prints anything about a finding, not even a count, and
-# every run makes the same calls whether or not there is one.
+# every run makes the same calls whether or not there is one, up to the submission. A submission
+# that fails looks like any other failure: one message for them all, and no command's own errors,
+# which can quote what they were given.
 #
 # Env: EXECUTION_FILE (claude-code-action's execution_file), GH_TOKEN (the advisory App's
 # token), GITHUB_REPOSITORY, PR_NUMBER, HEAD_SHA.
@@ -16,44 +18,52 @@ if [[ -z ${EXECUTION_FILE:-} || ! -f $EXECUTION_FILE ]]; then
   exit 0
 fi
 
-findings=$(jq -c '[.[] | select(.type == "result")] | last | .structured_output.private_findings' \
-  "$EXECUTION_FILE")
-if [[ -z $findings || $findings == null ]]; then
+findings=$(jq -c '[.[] | select(.type == "result")] | last | .structured_output.private_findings
+  | arrays' "$EXECUTION_FILE")
+if [[ -z $findings ]]; then
   echo "::error::the review's structured output is missing from its execution file"
   exit 1
 fi
 
+exec 2>/dev/null
+trap '[[ $? -eq 0 ]] || echo "::error::the private reporting step did not finish"' EXIT
+
+# Published ones are left out: their flaw was fixed, so finding it again means the fix is
+# incomplete, or a new flaw is in the same place. Either is worth one more report.
 known=$(mktemp)
-for state in triage draft published closed; do
+for state in triage draft closed; do
   gh api --paginate "repos/$GITHUB_REPOSITORY/security-advisories?state=$state&per_page=100" \
     --jq '.[].description // ""' >>"$known"
 done
 
+# One that can't be filed doesn't hold up the rest, but fails the step at the end, so the review
+# isn't marked as done and the next run finds it again.
+failed=
 while read -r finding; do
-  path=$(jq -r '.path' <<<"$finding")
-  path=${path#./}
-  path=${path#/}
-  symbol=$(jq -r '.symbol | gsub("^\\s+|\\s+$"; "")' <<<"$finding")
-  cwe=$(jq -r '.cwe | ascii_upcase | gsub("\\s"; "")' <<<"$finding")
-  [[ $cwe =~ ^CWE-[0-9]+$ ]] || cwe=CWE-UNKNOWN
-  marker="Fingerprint: \`$path::$symbol::$cwe\`"
-
+  # shellcheck disable=SC2016 # jq variables and markdown backticks, not the shell's
+  if ! report=$(jq -c --arg pr "$PR_NUMBER" --arg sha "$HEAD_SHA" '
+      (.path | ltrimstr("./") | ltrimstr("/")) as $path
+      | (.symbol | gsub("^\\s+|\\s+$"; "")) as $symbol
+      | (.cwe | ascii_upcase | gsub("\\s"; "")
+         | if test("^CWE-[0-9]+$") then . else "CWE-UNKNOWN" end) as $cwe
+      | "Fingerprint: `\($path)::\($symbol)::\($cwe)`" as $marker
+      | {$marker, body: ({
+          summary, severity,
+          description: "\(.description)\n\n---\nReported by the Claude PR review of #\($pr) at `\($sha)`.\n\($marker)",
+          vulnerabilities: [{package: {ecosystem: "pip", name: "foldyard"}}]
+        } + (if $cwe == "CWE-UNKNOWN" then {} else {cwe_ids: [$cwe]} end))}' <<<"$finding"); then
+    failed=1
+    continue
+  fi
+  marker=$(jq -r '.marker' <<<"$report")
   if grep -qF -- "$marker" "$known"; then
     continue
   fi
-
-  jq -n --argjson f "$finding" --arg marker "$marker" --arg cwe "$cwe" \
-    --arg pr "$PR_NUMBER" --arg sha "$HEAD_SHA" '
-    {
-      summary: $f.summary,
-      description: "\($f.description)\n\n---\nReported by the Claude PR review of #\($pr) at `\($sha)`.\n\($marker)",
-      severity: $f.severity,
-      vulnerabilities: [{package: {ecosystem: "pip", name: "foldyard"}}]
-    } + (if $cwe == "CWE-UNKNOWN" then {} else {cwe_ids: [$cwe]} end)' |
-    gh api -X POST "repos/$GITHUB_REPOSITORY/security-advisories/reports" --input - \
-      >/dev/null 2>&1 || {
-      echo "::error::filing a private vulnerability report failed"
-      exit 1
-    }
-  printf '%s\n' "$marker" >>"$known"
+  if jq -c '.body' <<<"$report" |
+    gh api -X POST "repos/$GITHUB_REPOSITORY/security-advisories/reports" --input - >/dev/null; then
+    printf '%s\n' "$marker" >>"$known"
+  else
+    failed=1
+  fi
 done < <(jq -c '.[]' <<<"$findings")
+[[ -z $failed ]]
