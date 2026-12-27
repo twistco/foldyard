@@ -1,7 +1,7 @@
 ---
 description: Run a Claude code review on the current branch/PR (also run by CI on every ready PR)
 argument-hint: "[PR number|URL] [--base <ref>] [--focus \"<areas>\"] [--post|--no-post]"
-allowed-tools: Read, Glob, Grep, WebSearch, WebFetch, Bash(git diff:*), Bash(git log:*), Bash(git merge-base:*), Bash(git merge-tree:*), Bash(git cat-file:*), Bash(git fetch:*), Bash(git branch:*), Bash(git rev-parse:*), Bash(git symbolic-ref:*), Bash(git remote:*), Bash(command -v gh), Bash(gh auth status:*), Bash(gh pr view:*), Bash(gh pr diff:*), Bash(gh pr list:*), Bash(gh pr comment:*), Bash(gh issue view:*), Bash(gh issue list:*), Bash(gh api repos/{owner}/{repo}/pulls/:*), Bash(gh api repos/{owner}/{repo}/issues/:*), Bash(echo:*), mcp__github_inline_comment__create_inline_comment
+allowed-tools: Read, Glob, Grep, Bash(git diff:*), Bash(git log:*), Bash(git merge-base:*), Bash(git merge-tree:*), Bash(git cat-file:*), Bash(git fetch:*), Bash(git branch:*), Bash(git rev-parse:*), Bash(git symbolic-ref:*), Bash(git remote:*), Bash(command -v gh), Bash(gh auth status:*), Bash(gh pr view:*), Bash(gh pr diff:*), Bash(gh pr list:*), Bash(gh pr comment:*), Bash(gh issue view:*), Bash(gh issue list:*), Bash(gh api repos/{owner}/{repo}/pulls/:*), Bash(gh api repos/{owner}/{repo}/issues/:*), Bash(echo:*), mcp__github_inline_comment__create_inline_comment
 model: opus
 ---
 
@@ -22,24 +22,28 @@ if it looks deliberate.
 
 ## Running in CI
 
-When `GITHUB_ACTIONS=true`: `gh` is authenticated (`GH_TOKEN`) and the PR's merge commit is checked
-out, but CI allows no `git` command, so take diffs from `gh` and the workflow's files (below), not
-`git`. Skip the dev-box notes in Step 1. The workflow doesn't wait for CodeRabbit, so its review of
-this push may be missing or partial: build on whatever of its comments are already there. Nobody
-reads your session output: post one summary comment plus any inline comments (Step 3) and nothing
-else. If posting fails, end the run with the error. Your final answer is the structured output the
-workflow asks for: the private findings of Step 3's **Disclosure**, or `{"private_findings": []}`
-when there are none.
+When `GITHUB_ACTIONS=true`, skip the dev-box notes in Step 1, and:
 
-`gh` is ready, so skip Step 1's detection line. **Don't call `gh api` in CI**: the workflow allows
-none, and has already fetched everything you'd need it for, into untracked files in the checkout:
-the inline threads (`.pr-review-threads.md`, Step 1b.3), what changed since the last review
-(`.pr-review-since.md`, Step 1b.4) and the published advisories
-(`.pr-review-published-advisories.md`, Step 3). Everything else comes from the `gh pr` commands. You
-start in the checkout, so run each command bare: never `cd` first, since a compound command is
-refused unless every part of it is allowed. The only shell commands CI allows are the
-`gh pr`/`gh issue` ones, so read files with the Read tool (never `cat` or `git show`), and take a
-command's output as it comes, never redirected into a file.
+- The PR's merge commit is checked out, and you start in it. Read files with Read, and search with
+  Grep and Glob, or with plain `grep`, `find` and `ls` where those tools don't exist. All of them
+  reach the checkout only.
+- The other shell commands allowed are `gh pr view`, `gh pr diff`, `gh pr list`, `gh issue view` and
+  `gh issue list`. `gh` is ready, so skip Step 1's detection line. Run each command bare: no `cd`
+  first, no chaining, no redirecting. `gh` takes a plain number there, never a URL or `--repo`, and
+  only the common flags (it names them when it refuses one). There is no `git`, `gh api`, `WebFetch`
+  or `WebSearch`.
+- The workflow has already fetched what you'd need those for, into untracked files in the checkout:
+  the inline threads (`.pr-review-threads.md`, Step 1b.3), what changed since the last review
+  (`.pr-review-since.md`, Step 1b.4) and the published advisories
+  (`.pr-review-published-advisories.md`, Step 3). The libraries' source is there too
+  (`.pr-review-libs/`, Step 2's **Verify before you report**). Search the repo's own directories by
+  name (`grep -rn <pattern> src tests`), so its matches don't drown yours.
+- It doesn't wait for CodeRabbit, so that review of this push may be missing or partial. Build on
+  whatever is there.
+- **Don't post the summary yourself.** Post inline comments (Step 3) as you go, then return the
+  structured output the workflow asks for: `review`, the summary comment in markdown, which the
+  workflow posts with its footer, and `private_findings` (Step 3's **Disclosure**), `[]` when there
+  are none. Where a step below says to post nothing, return an empty `review`.
 
 ## Arguments
 
@@ -51,7 +55,7 @@ Parse these optional arguments (all are optional — sensible defaults below):
   specific PR instead of the current branch.
 - **`--base <ref>`**: the base branch/ref to diff against (e.g. `--base develop`). Default: the PR's
   base branch when reviewing a PR, otherwise the repo's default branch (`origin/main`, falling back
-  to `origin/master`).
+  to `origin/master`). With a PR, see Step 1's "Another base".
 - **`--focus "<areas>"`**: extra emphasis for this review, e.g.
   `--focus "security and the new ZenStack policies"`. Fold this into your review.
 - **`--post`**: force posting the review as a PR comment (error out if no PR or no working `gh`).
@@ -79,8 +83,21 @@ command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1 && echo "gh: rea
     never one read later, so a push during the review is left for the next run.
   - Get the diff to review with `gh pr diff <number>` when a PR exists. It takes no commit, so it
     shows the live head: after reading it, read `headRefOid` again. If that's no longer the pinned
-    SHA, a push landed in between. In CI, stop without posting (that push started a run of its own);
+    SHA, a push landed in between. In CI, post nothing (that push started a run of its own);
     locally, pin the new head and read the diff again.
+  - **Another base.** `gh pr diff` always compares with the PR's own base branch, so when `--base`
+    names something else, don't use it. Make sure the PR's commit is here (`git cat-file -t <sha>`,
+    else `git fetch --no-tags origin pull/<number>/head`), and review the whole of
+    `git diff <base>...<pinned-sha>`. In a box that can't fetch it, say so and stop. Skip Step 1b.4:
+    the earlier reviews compared with the PR's own base. If you post, leave out the footer and name
+    the base in the summary instead, since a footer would tell the next run that the PR's own diff
+    has been reviewed.
+  - **Read the PR's files from its own commit.** Unless the pinned SHA is already `HEAD` here (or
+    this is CI), read them with `git show <pinned-sha>:<path>` and search with
+    `git grep -n <pattern> <pinned-sha> -- <paths>`, the files the PR doesn't touch included. Read,
+    Glob and Grep show whatever branch is checked out, where those can differ too. If the commit
+    isn't here, fetch it as above; in a box that can't, say in the review that the surrounding code
+    came from another branch.
   - **Read existing comments before reviewing** — see Step 1b.
 - If `gh` is **unavailable** (not installed, or not logged in):
   - Fall back to a local diff against the base ref: `git fetch` is not required — diff against the
@@ -150,8 +167,10 @@ enough to never truncate, so a `claude` or human entry is visible at a glance.
 **Step 1b.2 — read the full bodies, noise-stripped.** Read everyone's bodies whole (human, Claude,
 *and* the bots' actionable comments) with just the HTML-comment boilerplate removed — stripping
 `<!-- … -->` alone deletes the base64 internal-state blob and the walkthrough/release-notes markers,
-which is most of the bulk, while keeping the prose. A prior Claude review may appear as a normal PR
-**comment** (author login like `claude`) *or* as a **review** — this reads both:
+which is most of the bulk, while keeping the prose. A prior Claude review is a PR **comment** with
+the footer from Step 3, by `github-actions` (from CI), `claude` (from CI, before 2027), or whoever
+ran it locally. One from `github-actions` without a footer is a review whose run didn't finish: its
+findings count as raised, but its commits are still to review. This reads comments and reviews:
 
 ```bash
 gh pr view <number> --json comments,reviews --jq '
@@ -192,8 +211,8 @@ CodeRabbit marks a fixed finding with "✅ Addressed in commits …", and author
 
 **Step 1b.4 — incremental review.** Every posted Claude review ends with a footer naming the commit
 it reviewed (see Step 3). **In CI, read `.pr-review-since.md`** in place of the commands below. The
-workflow found the newest footer, counting only the Claude App's own comments, since anyone can post
-a footer. The file says there's nothing new, that it's a first pass, or to review the full
+workflow found the newest footer, counting only its own comments and the maintainers', since anyone
+can post a footer. The file says there's nothing new, that it's a first pass, or to review the full
 `gh pr diff`. Otherwise it points at `.pr-review-since.diff` and lists the PR's commits since. That
 diff is the PR's own change since the last review, whether the branch merged the base in or was
 rebased onto it: what the base brought in cancels out, so review the diff as it stands. A merge
@@ -201,16 +220,18 @@ commit in the list can still carry a conflict resolution, which shows in the dif
 change. Locally, find the most recent footer:
 
 ```bash
-gh pr view <number> --json comments,headRefOid --jq '
-  "head: \(.headRefOid)",
-  ([.comments[].body | capture("Claude PR review · reviewed up to `(?<sha>[0-9a-f]{40})`") | .sha] | last // "none")'
+gh api "repos/{owner}/{repo}/issues/<number>/comments?per_page=100" --paginate --jq '.[]
+  | select(.user.login == "github-actions[bot]"
+           or (.author_association | IN("OWNER", "MEMBER", "COLLABORATOR")))
+  | .body
+  | capture("(^|\n)<sub>Claude PR review · reviewed up to `(?<sha>[0-9a-f]{40})`</sub>\\s*$").sha'
 ```
 
-If there is none, it's a first pass: review the full `gh pr diff`. If it equals the head, there's
-nothing new: post nothing. Otherwise review only the PR's own change since then, worked out as CI
-does: replay both commits onto the same base and diff the two trees, so whatever the base brought in
-(merged in or rebased onto) cancels out. Run each command on its own, never chained, and carry the
-SHAs and tree ids between them by hand:
+The last line is the newest. If there is none, it's a first pass: review the full `gh pr diff`. If
+it equals the head, there's nothing new: post nothing. Otherwise review only the PR's own change
+since then, worked out as CI does: replay both commits onto the same base and diff the two trees, so
+whatever the base brought in (merged in or rebased onto) cancels out. Run each command on its own,
+never chained, and carry the SHAs and tree ids between them by hand:
 
 1. Make sure both commits are here: `git cat-file -t <sha>` says `commit` for each. For one that
    isn't, `git fetch --no-tags origin <sha>`.
@@ -241,10 +262,9 @@ report only what's new means the same.
 
 Use this to:
 
-- **Avoid duplication** — if a prior review (especially an earlier Claude one — it may be a plain
-  comment from a `claude` user, not a bot account) already raised a point that still stands, don't
-  restate it verbatim. Either skip it or note it's "still open from the last review" in a short
-  carry-over list.
+- **Avoid duplication** — if a prior review (especially an earlier Claude one) already raised a
+  point that still stands, don't restate it verbatim. Either skip it or note it's "still open from
+  the last review" in a short carry-over list.
 - **Do a real follow-up** — when there's a previous Claude review, frame this pass as an update:
   what's been **addressed** since, what's **still open**, and what's **newly introduced** by the
   latest commits. Diff your thinking against the last review rather than starting from scratch.
@@ -269,9 +289,8 @@ Review the changes for, in this order:
 `AGENTS.md` is the map, and `docs/dev/` the guide: the test tiers, CI, gotchas and
 **`docs/dev/invariants.md`, the don't-break list**. The threat model is in `SECURITY.md` and
 `docs/security.md`, and the reasons behind design calls are in `docs/adrs/`. A change that reverses
-an ADR needs a new ADR that supersedes it. Use `Read`, `Glob`, `Grep`, `WebSearch`, and `WebFetch`
-to investigate the codebase or library behaviour when you need more context. If `--focus` was given,
-weight the review toward those areas (but don't ignore the rest).
+an ADR needs a new ADR that supersedes it. If `--focus` was given, weight the review toward those
+areas (but don't ignore the rest).
 
 ### Security — read every change as an attacker in the box would
 
@@ -338,22 +357,33 @@ long list. A security finding names who the attacker is (a box process, a commit
 commenter) and what they gain. A boundary weakening you can't fully confirm still goes in, as a
 question with the path you traced.
 
+**Check a claim about a library in its source**, not from memory: what a function escapes, returns
+or raises depends on the version. In CI, `.pr-review-libs/` holds the runtime dependencies at the
+versions the PR locks (`grep -rn "def from_markup" .pr-review-libs/textual`). Locally, read the dev
+venv's `site-packages/`, after checking that its version is the one in the PR's `uv.lock`. Cite the
+library's file and line in the finding. If the source isn't there, or the claim is about something
+else you can't look up (Lima, nft, a GitHub feature), say that you haven't checked it. The libraries
+are there to read, not to review.
+
 Keep the review skimmable: group findings by severity or theme, reference `file:line`, and call out
 what's good as well as what needs work. Put nits in one short list at the end, or leave them out. If
 there's nothing material to flag, say so plainly rather than inventing nits.
 
 ## Step 3 — Deliver
 
-- **Posting to a PR** (auto-mode with a PR + ready `gh`, or `--post`): post the review as a single
-  PR comment: `gh pr comment <number> --body "<your review in markdown>"` Then share the comment URL
-  with the user. When this is a follow-up (Step 1b found a prior Claude review), open the comment by
-  making that explicit — e.g. a short "Follow-up review" header with the addressed / still-open /
-  new breakdown — so the thread reads as a continuation, not a fresh dump. Pass the body via
-  `--body-file -` (stdin) if it's long or has tricky shell characters.
+- **In CI**, return the summary as `review`, without a footer: the workflow adds it. On a follow-up,
+  open it as described next.
+
+- **Posting to a PR locally** (auto-mode with a PR + ready `gh`, or `--post`): post the review as a
+  single PR comment: `gh pr comment <number> --body "<your review in markdown>"` Then share the
+  comment URL with the user. When this is a follow-up (Step 1b found a prior Claude review), open
+  the comment by making that explicit — e.g. a short "Follow-up review" header with the addressed /
+  still-open / new breakdown — so the thread reads as a continuation, not a fresh dump. Pass the
+  body via `--body-file -` (stdin) if it's long or has tricky shell characters.
 
   End the comment with this footer line, using the full head SHA you pinned in Step 1 (never the
-  live head: the PR may have moved on while you reviewed). The next run reads it to find where to
-  continue (Step 1b.4):
+  live head: the PR may have moved on while you reviewed), unless Step 1's "Another base" applies.
+  The next run reads it to find where to continue (Step 1b.4):
 
   ```markdown
   <sub>Claude PR review · reviewed up to `<40-char head sha>`</sub>

@@ -9,7 +9,10 @@ job uses standard runners, which GitHub bills nothing for on a public repository
 `claude-pr-review.yml` posts an advisory Claude review on each same-repo PR, from the base branch's
 `.claude/commands/pr-review.md`, the prompt `/pr-review` runs locally. A flaw it finds already on
 main is filed as a private vulnerability report by `.github/scripts/report-private-findings.sh`,
-never posted.) Five jobs, the two host tiers sharded (below):
+never posted. The review reads comments anyone can write, so it gets the job's own token, which
+can't push code, and no way to reach another site. It checks library claims in the locked wheels,
+which the workflow unpacks without running the PR's code. `tests/test_claude_pr_review.py` runs the
+workflow's steps against a fake `gh`.) Five jobs, the two host tiers sharded (below):
 
 | job | what | engine |
 | -- | -- | -- |
