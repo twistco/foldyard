@@ -92,6 +92,12 @@ command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1 && echo "gh: rea
     the earlier reviews compared with the PR's own base. If you post, leave out the footer and name
     the base in the summary instead, since a footer would tell the next run that the PR's own diff
     has been reviewed.
+  - **Read the PR's files from its own commit.** Unless the pinned SHA is already `HEAD` here (or
+    this is CI), read them with `git show <pinned-sha>:<path>` and search with
+    `git grep -n <pattern> <pinned-sha> -- <paths>`, the files the PR doesn't touch included. Read,
+    Glob and Grep show whatever branch is checked out, where those can differ too. If the commit
+    isn't here, fetch it as above; in a box that can't, say in the review that the surrounding code
+    came from another branch.
   - **Read existing comments before reviewing** — see Step 1b.
 - If `gh` is **unavailable** (not installed, or not logged in):
   - Fall back to a local diff against the base ref: `git fetch` is not required — diff against the
