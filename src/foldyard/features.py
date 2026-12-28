@@ -80,6 +80,7 @@ SHAPES: dict[str, str] = {
     "box": TABLE,
     "claude": TABLE,
     "codex": TABLE,
+    "copilot": TABLE,
     "vscode": TABLE,
     "reclaim": TABLE,
     "plugins": OPEN,
@@ -190,7 +191,7 @@ KEYS: tuple[Key, ...] = (
     Key("box", "tools", pitch="one-time tool installs, reported ✓/✗ at box up"),
     Key("box", "packages", "0.5.0", "system packages baked into a cached layer of the box image"),
     Key("box", "git_hooks", "0.12.0", "the checkout's own git hooks run in the box"),
-    # [claude] · [codex] · [vscode]
+    # [claude] · [codex] · [copilot] · [vscode]
     Key("claude", pitch="Claude Code in the box (`fy claude`)"),
     *_keys("claude", "keyless", "system_prompt", "settings"),
     Key(
@@ -206,6 +207,28 @@ KEYS: tuple[Key, ...] = (
         "transcript_sync_seconds",
         "0.3.2",
         "Codex's transcripts copied out while the box runs",
+    ),
+    Key("copilot", since="0.17.0", pitch="the GitHub Copilot CLI in the box (`fy copilot`)"),
+    Key(
+        "copilot",
+        "keyless",
+        "0.17.0",
+        "Copilot keyless with a Copilot-only PAT, injected on your computer",
+        on="api-key",
+    ),
+    Key(
+        "copilot",
+        "keyless",
+        "0.17.0",
+        "Copilot keyless from your host `gh` token, a timed emergency switch",
+        on="oauth",
+    ),
+    *_keys("copilot", "system_prompt", "oauth_user", since="0.17.0"),
+    Key(
+        "copilot",
+        "transcript_sync_seconds",
+        "0.17.0",
+        "Copilot's transcripts copied out while the box runs",
     ),
     Key("vscode", pitch="VS Code attached to the box, its server kept across rebuilds (`fy code`)"),
     Key("vscode", "extensions", "0.3.0", "VS Code extensions installed in the box on attach"),
