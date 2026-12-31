@@ -268,6 +268,10 @@ work already goes that way.
   docs/git-boundary-spike-kit/run.sh   # a throwaway VM, deleted at the end; needs a baked base
   ```
 
+  Every round after the control should end `3 landed`, and every last check say `ok`. It passed on a
+  Linux host over 9p, compiling the rule in the guest. It makes 36 attacks: the two added since the
+  table use the name `.GIT/config`, which only a disk like a Mac's would find.
+
 - **Git apps.** Fork, VS Code and others haven't been opened on such a checkout. Level 1 leaves an
   ordinary `.git`, so there is little to go wrong; the `box` remote is the one new thing they would
   show.
