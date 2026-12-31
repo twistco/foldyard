@@ -19,28 +19,37 @@ first tries the file as a `gitdir:` pointer, so a "bundle" the box wrote can nam
 Git here never opens a path the box wrote; the bytes go to `index-pack --strict` on a pipe, into a
 quarantine directory, which is what `receive-pack` does with a push.
 
-Host verbs: split, publish, worktree, take, review. Box verbs: seed, apply, snap, send. Each side
-holds, per branch, its own value and the last value both sides had (refs/fy/base/*), and says it, so
-"who moved it" is never a guess.
+Host verbs: split, publish, worktree, take, review. Box verbs: seed, apply, want, snap, send.
+Each side holds, per branch, its own value and the last value both sides had (refs/fy/base/*),
+and says it, so "who moved it" is never a guess.
 """
 
+import contextlib
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 GIT = os.environ.get("FY_GIT", "git")
 MOVED = bool(os.environ.get("FY_MOVED"))
 OID = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
+WORKTREE = re.compile(r"[a-z0-9][a-z0-9-]{0,40}")
 MAX_PACK = 2 << 30
 MAX_MANIFEST = 4 << 20
 ZERO = "0" * 40
 # For the airlock: none of the user's config is needed, so none is read.
 CLEAN = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0"}
+NO_HOOKS = {
+    "GIT_CONFIG_COUNT": "1",
+    "GIT_CONFIG_KEY_0": "core.hooksPath",
+    "GIT_CONFIG_VALUE_0": "/dev/null",
+}
 STRICT = (
     "-c",
     "fetch.fsckObjects=true",
@@ -68,6 +77,75 @@ RUNS = re.compile(
 
 class Refused(Exception):
     pass
+
+
+class Locked(Refused):
+    """Another git has an index lock: nothing was changed, so try the same transfer again later."""
+
+
+@contextlib.contextmanager
+def index_locks(gds, wait=1.0):
+    """git's own lock on each index, held BEFORE any branch moves. Moving the branch first and then
+    failing to get the lock leaves the whole commit showing as staged, the other way round. While
+    it's held no git here can commit, stage or refresh the index."""
+    held, end = [], time.monotonic() + wait
+    try:
+        for gd in gds:
+            while True:
+                try:
+                    os.close(
+                        os.open(gd / "index.lock", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                    )
+                    held.append(gd / "index.lock")
+                    break
+                except FileExistsError:
+                    if time.monotonic() > end:
+                        raise Locked(f"{gd}/index.lock is held: trying again later") from None
+                    time.sleep(0.02)
+        yield
+    finally:
+        for lock in held:
+            lock.unlink(missing_ok=True)
+
+
+def carry_index(d, tree, old, new):
+    """Under the lock: move the index from commit `old` to `new`, path by path. A path you staged
+    yourself keeps what you staged; every other path the commits differ in becomes `new`'s. Returns
+    the paths both of you changed: committing those as staged would undo the other side's."""
+    index, tmp = d / "index", d / "fy-index"
+    shutil.copyfile(index, tmp)
+    env = {"GIT_INDEX_FILE": str(tmp)}
+    staged = {}
+    for e in git(d, "ls-files", "-s", "-z", env=env, tree=tree).split("\0"):
+        if e:
+            meta, path = e.split("\t", 1)
+            staged[path] = tuple(meta.split()[:2])
+    feed, both, none = [], [], ("000000", ZERO)
+    it = iter(git(d, "diff-tree", "-r", "-z", "--no-renames", old, new).split("\0"))
+    for meta in it:
+        if meta.startswith(":"):
+            m1, m2, o1, o2, _ = meta[1:].split()
+            path = next(it)
+            have = staged.get(path, none)
+            if have == (m1, o1):
+                feed.append(f"{m2} {o2}\t{path}\0")
+            elif have != (m2, o2):
+                both.append(path)
+    # Removals first, so a file can become a folder of the same name.
+    feed.sort(key=lambda e: not e.startswith("000000"))
+    git(
+        d,
+        "update-index",
+        "--replace",
+        "-z",
+        "--index-info",
+        env=env,
+        tree=tree,
+        stdin="".join(feed),
+    )
+    git(d, "update-index", "-q", "--refresh", env=env, tree=tree, ok=True)
+    os.replace(tmp, index)
+    return both
 
 
 def git(gd, *args, env=None, ok=False, tree=None, stdin=None, raw=False):
@@ -136,7 +214,10 @@ def manifest(data):
         if not (OID.fullmatch(head) or head.removeprefix("ref: ") in heads):
             raise Refused(f"manifest: HEAD of {wt!r}")
         outs[wt] = {"head": head, "busy": bool(c["busy"])}
-    return {"heads": heads, "base": base, "checkouts": outs}
+    want = m.get("want", [])
+    if not isinstance(want, list) or len(want) > 50 or not all(map(WORKTREE.fullmatch, want)):
+        raise Refused("manifest: worktree names")
+    return {"heads": heads, "base": base, "checkouts": outs, "want": want}
 
 
 def head_of(gd):
@@ -264,6 +345,11 @@ def unpack(gd, pack, tips, *known, commits=False):
 
 
 def settle(gd, main, m, other):
+    with index_locks([d for d, _ in checkouts(gd).values()]):
+        return settle_locked(gd, main, m, other)
+
+
+def settle_locked(gd, main, m, other):
     """Fold the other side's branches into this repository. Per branch: L ours, B the last value of
     theirs we folded in, R theirs, S the last value of ours THEY folded in before moving to R. L is
     replaced only when nothing of ours is lost by it: L hasn't moved (L = B), or they moved on from
@@ -350,14 +436,9 @@ def settle(gd, main, m, other):
                 mark.write_text(here)
         now = git(d, "rev-parse", "-q", "--verify", "HEAD", ok=True).stdout.strip()
         if now and at[wt] and now != at[wt]:
-            # Two-tree merge of the index alone: what you staged is carried where nothing overlaps.
-            r = git(d, "read-tree", "-i", "-m", at[wt], now, tree=tree, ok=True)
-            if r.returncode:
-                said.append(
-                    f"STAGED WORK overlaps{tag}; index left as it was: {r.stderr.strip()[:200]}"
-                )
-            else:
-                git(d, "update-index", "-q", "--refresh", tree=tree, ok=True)
+            both = carry_index(d, tree, at[wt], now)
+            if both:
+                said.append(f"you staged and {other} committed{tag}: {', '.join(map(ascii, both))}")
     return said
 
 
@@ -479,6 +560,25 @@ class Host:
         (self.gd / "worktrees" / name / "fy-base-head").write_text(f"ref: wt/{name}")
         return self.publish()
 
+    def _wanted(self, m):
+        """Worktrees the box asked for (`want`): it can't write a `.git`, so your computer makes the
+        record, the branch and the pointer, and no files. The box checks those out itself, so none
+        of your filters or hooks run on them."""
+        for name in m["want"]:
+            path, branch = self.tree.parent / name, f"wt/{name}"
+            if (self.gd / "worktrees" / name).exists():
+                continue
+            if os.path.lexists(path):
+                raise Refused(f"worktree {name}: something is already there")
+            exists = branch in refs(self.gd, "refs/heads/")
+            git(self.gd, "worktree", "prune")
+            how = [str(path), branch] if exists else ["-b", branch, str(path)]
+            git(self.gd, "worktree", "add", "-q", "--no-checkout", *how, env=NO_HOOKS)
+            d = self.gd / "worktrees" / name
+            git(d, "read-tree", "HEAD", tree=path)
+            (d / "fy-base-head").write_text(f"ref: {branch}")
+            yield f"made the worktree {name}, as the box asked"
+
     def take(self, follow=True):
         """One pass over what the box sent. Nothing of it reaches your repository until it is whole,
         fsck-clean and built only on what the box was shown."""
@@ -499,6 +599,10 @@ class Host:
                 git(self.gd, *STRICT, "fetch", "-q", "--prune", "--no-tags", "box")
                 if follow:
                     said += settle(self.gd, self.tree, m, "box")
+                    said += self._wanted(m)
+            except Locked as e:
+                said.append(f"not yet {seq}: {e}")
+                break
             except (Refused, OSError, ValueError, KeyError, TypeError, AttributeError) as e:
                 said.append(f"REFUSED {seq}: {e}")
             done.write_text(str(seq))
@@ -573,6 +677,15 @@ class Box:
         )
         (d / "fy-base-head").write_text(head)
         git(d, "read-tree", heads[head[5:]] if head[:5] == "ref: " else head, tree=tree)
+        if os.listdir(tree) == [".git"]:  # one this box asked for: its files are the box's to write
+            git(d, "checkout-index", "-a", "-q", "-u", tree=tree)
+
+    def want(self):
+        """Ask for a worktree (WT=name). It exists once your computer has taken and published."""
+        asked = self.gd / "fy-want"
+        names = {*(asked.read_text().split() if asked.exists() else []), os.environ["WT"]}
+        asked.write_text("\n".join(sorted(names)))
+        return self.send()
 
     def snap(self):
         """Uncommitted work as a commit on `fy-wip/<branch>`, through an index of its own: nothing
@@ -605,7 +718,9 @@ class Box:
 
     def send(self):
         heads = refs(self.gd, "refs/heads/")
-        body = state_of(self.gd, heads)
+        body, asked = state_of(self.gd, heads), self.gd / "fy-want"
+        names = asked.read_text().split() if asked.exists() else []
+        body["want"] = [n for n in names if not (self.gd / "worktrees" / n).exists()]
         sig, mark = json.dumps(body, sort_keys=True), self.gd / "fy-sent"
         if mark.exists() and mark.read_text() == sig:
             return []

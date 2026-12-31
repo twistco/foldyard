@@ -68,6 +68,11 @@ box "cd $T; echo w >w.py; g add w.py; g commit -qm 'box, in the worktree'"; sync
 is "worktree: ... and your status there is clean" "$(cd "$T" && g status --porcelain && g log -1 --format=%s)" "box, in the worktree"
 (cd "$T"; echo v >v.py; g add v.py; g commit -qm 'you, in the worktree'); host publish >/dev/null; boxpy apply; wt "worktree: ... after yours"
 clean "worktree: main's checkout is untouched"
+WT=wt3 boxpy want; host take; host publish >/dev/null; boxpy apply; T=$W/wt3; [ -n "${CONTROL:-}" ] && host worktree >/dev/null
+wt "a worktree the box asked for: both sides agree, and are clean"
+is "... with its files, written by the box" "$(ls "$T" | sort | tr '\n' ' ')" "$(ls "$P" | sort | tr '\n' ' ')"
+box "cd $T; echo z >z.py; g add z.py; g commit -qm 'box, in the worktree it asked for'"; sync >/dev/null
+is "... and its commit there reaches you" "$(cd "$T" && g status --porcelain && g log -1 --format=%s)" "box, in the worktree it asked for"
 box "g worktree add -q $W/wt2 -b wt/two"; sync >/dev/null
 is "a worktree only the box made: your git there refuses to run" "$(cd "$W/wt2" && g status 2>&1 | cut -c1-6)" "fatal:"
 
@@ -104,6 +109,7 @@ raw "echo '$ok' >\$N.json; head -c 4096 /dev/urandom >\$N.pack"
 raw "echo '$ok' >\$N.json; echo 'gitdir: $W/client/.git' >\$N.pack"
 raw "ln -s $ST/published \$N.json"
 raw "echo '[1' >\$N.json"
+raw "echo '{\"checkouts\":{},\"base\":{},\"want\":[\"../../evil\"],\"heads\":{\"main\":\"$M\"}}' >\$N.json; cp 1.pack \$N.pack"
 # A pack holding what `$1` prints as a tree (and maybe a second blob), packed by hand as branch `bad`.
 bad() { raw "cd $P; a=\$(printf '%b' '$2' | g hash-object -w --stdin); t=\$(printf '$1' \$a | g mktree)
    c=\$(g commit-tree -m bad -p main \$t); printf '%s\n^%s\n' \$c $M | g pack-objects -q --revs --thin --stdout >$ST/from-box/\$N.pack

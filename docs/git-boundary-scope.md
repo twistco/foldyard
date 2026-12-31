@@ -97,9 +97,19 @@ box's is at `box/<branch>`. A replaced value stays in your reflog, and a deleted
 `refs/fy/gone/<branch>`.
 
 `airlock-test.sh` covers ordinary work (commits, amend, rebase, branch switches, staged work carried
-over, both sides committing at once, linked worktrees), the attacks above, and 16 hand-made hostile
-transfers: 54 checks, all passing on the three git versions. With `CONTROL=1` the box shares your
+over, both sides committing at once, linked worktrees), the attacks above, and 17 hand-made hostile
+transfers: 57 checks, all passing on the three git versions. With `CONTROL=1` the box shares your
 `.git` as it does today, and the attack checks fail as they should.
+
+**Files staged that nobody staged.** This is the everyday cost of one `.git` shared by two systems,
+and two repositories remove its cause: your index is only ever written on your computer, where git's
+own lock works. The transfer still has to get one thing right. The prototype first moved the branch
+and then updated the index, and an app holding the lock in between left the whole commit showing as
+staged, for good. It now takes git's lock before it moves anything, puts the transfer off if it
+can't, and changes only the paths the box's commit changed. `staged-test.sh` commits from the box 25
+times under a program that never stops refreshing the repository: nothing is ever staged that you
+didn't stage. One case is real rather than spurious: if you staged a file and the box then committed
+it, your version stays staged, and the transfer says so.
 
 | time taken, native disk | foldyard's repository (306 commits, 463 files) | a synthetic one (3,000 commits, 40,000 files) |
 | -- | -- | -- |
@@ -150,10 +160,14 @@ code, which is where the first guard broke, and it broke here in the same way.
 - A commit takes a moment to appear on the other side, instead of being there at once.
 - If you and the box commit to one branch at the same moment, you get `main` and `box/main` to
   merge.
-- The box can't `git init` or `git clone` inside the checkout, nor make a worktree there. That
-  affects tools that clone into the project (`pip install -e git+…` into `src/`, CMake's
-  `FetchContent`, Composer from source). Those folders need a volume, as `node_modules` has. A
-  worktree the box asks for can be made by your computer when it takes the next transfer.
+- The box can't `git init` or `git clone` inside the checkout. That affects tools that clone into
+  the project (`pip install -e git+…` into `src/`, CMake's `FetchContent`, Composer from source).
+  Those folders need a volume, as `node_modules` has.
+- `fy worktree add` still works in the box, but as a request. The box can't write a worktree's
+  `.git`, so it asks in its next transfer; your computer makes the branch, the record and the
+  pointer, with no files and no hooks, and the box then writes the files. This is prototyped and
+  tested. Removing one would go the same way. Claude Code's own worktrees (`.claude/worktrees/`) are
+  made by plain git, so that folder needs a volume in the box, or its worktree hook pointed at `fy`.
 - A stack container that mounts the checkout gets "permission denied" on `.git`: `git describe` in a
   service fails, and so does a build context read in the VM that doesn't ignore `.git`.
 - The box's git config is its own. What you set on one side doesn't show on the other.
@@ -166,6 +180,9 @@ to race on.
 
 - **The files themselves.** The box still writes your `Makefile`, `package.json`, `.envrc` and
   `.vscode/tasks.json`, and your tools run them. Git stops being the way in; the shared files don't.
+  No boundary can close this fully, since harmful code can sit in the application itself. What it
+  leaves you is review, which is why git has to tell the truth. The short list worth a notice is
+  what runs on your computer without you choosing it: editor tasks, `.envrc`, hooks.
 - **Hooks kept in tracked files.** If your own config says `core.hooksPath = .husky`, your git runs
   a file the box can edit. Your computer would have to run those hooks in the box, or `fy doctor`
   name them.
@@ -220,19 +237,29 @@ shared.
 | depends on | nothing | the guest rule, plus masking on Linux | only the airlock |
 | work in foldyard | none | medium | large |
 
-**Recommendation:** build the airlock, then level 1, with level 2 as a mode for work you trust less.
-Level 1 removes git as a channel for everyone without changing how anyone works, and may delete more
-code than it adds. Level 2 is the stronger boundary, but it asks people to give up live files, so it
-is better chosen than imposed.
+**Recommendation: the airlock, then level 1.** The maintainer reads the box's uncommitted changes as
+they happen, in a git app, and the two sides' git falling out of step is the daily annoyance. Level
+1 keeps the first and removes the cause of the second. Level 2 stays as a later mode for work you
+trust less.
 
-There is a case for the opposite order. Level 2 needs no BPF, no masking and nothing
-platform-specific, and its guarantee is easier to state. If most people already work with an editor
-attached to the box, it may be both the simpler and the better default.
+### Pushing
 
-**And a cheaper level 2 exists today:** the box pushes to GitHub with its scoped token and you
-fetch. That is the same design, with GitHub as the airlock. It doesn't cover unpublished work, needs
-the network, and does nothing about the shared `.git`, but it is worth knowing how much of your own
-work already goes that way.
+The box doesn't push today. It has no credential for it, the proxy refuses a push whatever
+credential comes with it, and the GitHub App is set up without write access to contents. The airlock
+allows something in between: **your computer pushes what the airlock accepted**, to `box/<branch>`
+only, on rules you set. The box still holds nothing that can push, and a change to
+`.github/workflows/` or another file on the list can wait for you.
+
+What that would share with everyone else is less about colleagues checking a branch out than about
+what runs by itself when it lands:
+
+- **CI runs before any reviewer looks**, bots included. A job that runs on a push or a pull request,
+  runs code from the branch, and holds a secret gives that secret to whatever the box wrote.
+- **Review bots read what the box wrote**, so they can be talked round. They are good at mistakes
+  and weaker against an attacker, and two of them may fail together. They shouldn't count as the
+  approval.
+- **The main branch has to need a person.** If it needs only a passing check, whatever can push can
+  also merge.
 
 ## Options set aside
 
@@ -241,7 +268,7 @@ work already goes that way.
 | locking more parts of `.git`, or making the list longer | the table at the top; there's no knowing when the list is complete |
 | read-only mounts in the guest | the first spike, and the virtiofs and 9p rows above. Also untested: whether `.GIT/config` gets round one on a Mac's case-insensitive disk |
 | symlinks to files outside, locked with macOS's immutable flag | protects `config` and `hooks/` only, so the table still applies |
-| **your repository outside the checkout, `.git` a one-line file** | works (`FY_MOVED=1`, the same 54 checks), and on macOS the one file could be locked with the immutable flag. Kept in reserve: it is the only host-side lock macOS offers, but it changes your checkout and needs every git app to follow the pointer |
+| **your repository outside the checkout, `.git` a one-line file** | works (`FY_MOVED=1`, the same 57 checks), and on macOS the one file could be locked with the immutable flag. Kept in reserve: it is the only host-side lock macOS offers, but it changes your checkout and needs every git app to follow the pointer |
 | a filesystem of ours over `.git` (FUSE) | a second slow layer for every git operation, to enforce a list we can't know is complete |
 | settings that switch hooks and `fsmonitor` off for your git | each covers some commands; git apps with their own library ignore them |
 | file sync (Mutagen, rsync) | leaves out only a *folder* called exactly `.git`: a `.git` file or `.GIT` still syncs |
@@ -303,14 +330,23 @@ work already goes that way.
 5. Level 2, experimental.
 6. Once level 1 is the default: retire ADR-0021's shim and what goes with it.
 
-## Decisions for the maintainer
+## Decisions
 
-1. Which comes first, level 1 or level 2 (see [Choosing](#choosing)).
-2. Whether the box may move the branch you have checked out, as it does now, or only ever `box/*`.
-   The prototype does the first in level 1. The second is simpler and safer, and less like today.
-3. Whether a transfer that changes files your tools run is held until you look, or only listed.
-4. Whether `git commit` in the box waits for your computer to take it, so it behaves as today, or
+Following from the maintainer's answers to the first draft, and theirs to overrule:
+
+- **Level 1 first**, for the reasons under [Choosing](#choosing).
+- **In level 1 the box's commits move your branch**, as now. The files are shared, so if your branch
+  stayed behind, everything the box had committed would show as your uncommitted changes. In level 2
+  the box only ever gets `box/*`.
+- **Worktrees made from the box stay**, as a request your computer carries out.
+
+Open:
+
+1. Whether your computer may push `box/*` by itself, and what holds a push back (see
+   [Pushing](#pushing)).
+2. Whether a transfer that changes files your computer runs unasked gives a notice, or nothing.
+3. Whether `git commit` in the box waits for your computer to take it, so it behaves as today, or
    returns at once.
-5. Whether macOS is content with a rule in the guest's kernel, or should also move the repository
+4. Whether macOS is content with a rule in the guest's kernel, or should also move the repository
    out and lock the pointer.
-6. The setting's name: `[project] git = "shared" | "own" | "branches"` is a first guess.
+5. The setting's name: `[project] git = "shared" | "own" | "branches"` is a first guess.
