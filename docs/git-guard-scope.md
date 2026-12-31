@@ -2,7 +2,10 @@
 
 Status: **Part 1's read-only guard was spiked on 2026-11-18 and does not hold** on a macOS host (vz,
 virtiofs); what's left of Part 1 is reporting, and an option on your computer's own filesystem that
-is tried on the host only. Part 2, `fy share`, is unchanged by the spike. Nothing is built. Related:
+is tried on the host only. Nothing is built. **Superseded on 2026-12-31 for protecting `.git`** by
+[git-boundary-scope.md](./git-boundary-scope.md): locking the parts listed here isn't enough, so the
+box gets a repository of its own. Part 2, `fy share`, still stands, except that it can't use a
+bundle (see the note there). Related:
 [ADR-0023](./adrs/0023-no-host-executed-code-from-the-repo-mount.md) (this is its first remaining
 channel), [ADR-0033](./adrs/0033-a-to-box-and-a-from-box-beside-the-checkout.md) (read-only that
 holds outside the box), [ADR-0032](./adrs/0032-a-root-collector-in-the-guest.md) (an opt-in
@@ -50,6 +53,11 @@ From the working tree:
 
 `.gitattributes` and `info/attributes` only name a filter; the command is in `config`.
 `objects/info/alternates` makes your git read objects from another path, which runs nothing.
+
+**The list isn't complete** (2026-12-31): a stopped rebase's todo list runs commands too, and so
+does a bare repository in a subdirectory, with no `.git` anywhere. Refs, the index and stored
+objects run nothing, but make your git show you something false. git-boundary-scope.md has the
+tests.
 
 **`config` is the one that matters.** Whoever can write it chooses `core.hooksPath`, so protecting
 `hooks/` or any pointer without it protects nothing (the spike showed your git following a
@@ -99,9 +107,13 @@ namespace exists are locked against a box and everything it can start**, privile
 non-recursive binds and `/proc/1/root` included. That holds for anything on the guest's own
 filesystems; it is the shared folder, renamed under the guest from outside, that defeats it here.
 
-Not tested: 9p on Linux and WSL2 hosts (a different cache, but the same guest-side entries renamed
-from outside), whether a mount moved into a running box's namespace can be taken off (moot), and
-what agents trip on with a read-only `config` (moot).
+**On 9p**, tried on 2026-12-31 (a Linux host): the same guard held after a `git config` on your
+computer, but the box then read the new file at the old one's length, and its git stopped at
+`bad config line`. On virtiofs from a Linux host, the second row from the bottom repeated exactly: a
+box set `core.hooksPath` and your git read it.
+
+Not tested: whether a mount moved into a running box's namespace can be taken off (moot), and what
+agents trip on with a read-only `config` (moot).
 
 ### What's left: telling you before your git runs it
 
@@ -158,10 +170,11 @@ delete, `chmod`, not `chflags` or the rules):
 `.git/commondir` is made in advance, holding `.`, and locked: git honours one in any git directory,
 so a box could otherwise point yours at another. `config.worktree` is read only if `config` asks.
 
-**Not tested, and it decides this:** a guest's root, through virtiofs. FUSE has no operation for the
-flag or the rule, but Apple's server isn't open to read: whether it passes on an extended attribute
-that holds one (`com.apple.system.Security` for the rule), or an ioctl, is what has to be tried.
-Fork, VS Code and other tools with a git library of their own haven't been tried either.
+**Not tested, and it decides this:** a guest's root, through virtiofs. Linux passes a request to
+change a file's flags (`FS_IOC_SETFLAGS`) on to a FUSE server as an ioctl, and any extended
+attribute by name, but Apple's server isn't open to read: whether it acts on either
+(`com.apple.system.Security` holds the rule) is what has to be tried. Fork, VS Code and other tools
+with a git library of their own haven't been tried either.
 
 **What it would cost.** A box needs a `config` at the same path on its own side, copied from yours,
 so what one side sets the other no longer sees by itself. Submodules' `config` and each linked
@@ -194,6 +207,12 @@ every backend, since the checkout is already shared. It is the pattern claude-co
 | `fy share refresh <name>` | copies the original in again, refusing while the copy has commits `pull` hasn't brought back |
 | `fy share ls` / `rm <name>` | what's shared, and removal |
 
+**Not a bundle after all (2026-12-31).** `git fetch <file>` first tries the file as a pointer, so a
+"bundle" the box wrote as one line, `gitdir: /path/to/another/repo`, makes your git fetch that other
+repository. Saving it outside the checkout first doesn't help, since it is the content that points.
+Use the checked transfer in [git-boundary-scope.md](./git-boundary-scope.md) instead; the verbs
+above don't change. The reasoning below is kept as it was written.
+
 **Why a bundle.** It is a remote packed into one file: commits and branch names, nothing else.
 Fetching from it runs nothing from the copy (no config, no hooks, no filters), so the copy's `.git`
 needs nothing guarded. `fy share add` can also add the saved bundle to the original as a remote
@@ -222,10 +241,12 @@ untracked files it carried.
 `docs/git-guard-spike-kit/run.sh [vm-name]` on a host with Lima and a baked base
 (`fy machine base bake`): it clones the base into a throwaway VM, which it deletes at the end, and
 touches no project VM. `guard.sh` is the guard (guest root), `attack.sh` every attempt, one line
-each, `LANDED` or `refused`, undoing what lands. The rounds are the table's rows in order. On a
-Linux or WSL2 host the clone would use 9p, the row this scope hasn't seen.
+each, `LANDED` or `refused`, undoing what lands. The rounds are the table's rows in order.
 
 ## Phases
+
+Phases 1, 2 and 4 are superseded by git-boundary-scope.md's own, unless level 1 there fails on a
+Mac.
 
 1. The spike immutable pointers need, from a box's root through virtiofs: the attacks above, and
    undoing the lock first (`chattr` and `FS_IOC_SETFLAGS`, `setxattr` and `removexattr` on the names

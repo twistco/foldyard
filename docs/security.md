@@ -92,12 +92,18 @@ remain ([ADR-0023](./adrs/0023-no-host-executed-code-from-the-repo-mount.md)):
   `.git/hooks/*` and `.git/config` (aliases, and since git 2.54 `[hook]` entries) can be written
   from the box and run on your computer the next time you use git in that checkout. foldyard can't
   close this without owning your `.git`, so treat a shared checkout's hooks as code you are choosing
-  to run. foldyard's own git on your computer (`fy worktree add` and `remove`) runs none of them,
-  and no `core.fsmonitor` command either, and `fy worktree add` says when it skipped any. Nor does
-  it check files out or read them on your computer, since git runs the filter drivers the shared
-  config names (Git LFS's, or one planted from a box) for every file it checks out or compares:
-  `fy worktree add` only records the worktree there and checks its files out in a container, and
-  `fy worktree remove` checks for uncommitted work, and saves it, in a container too
+  to run. The same goes for a rebase you stopped in, whose todo list can hold `exec` lines, and for
+  a repository planted in a subdirectory, which a git prompt in that folder reads
+  (`git config --global safe.bareRepository explicit` stops the kind that has no `.git`). The box
+  can also change what your git *shows* you, by moving refs or marking a changed file as unchanged,
+  so review its work where it was pushed.
+  [git-boundary-scope.md](https://github.com/twistco/foldyard/blob/main/docs/git-boundary-scope.md)
+  is the proposal to end this. foldyard's own git on your computer (`fy worktree add` and `remove`)
+  runs none of them, and no `core.fsmonitor` command either, and `fy worktree add` says when it
+  skipped any. Nor does it check files out or read them on your computer, since git runs the filter
+  drivers the shared config names (Git LFS's, or one planted from a box) for every file it checks
+  out or compares: `fy worktree add` only records the worktree there and checks its files out in a
+  container, and `fy worktree remove` checks for uncommitted work, and saves it, in a container too
   ([git](./git.md)). So foldyard's git on your computer runs no filter driver at all. It fetches
   nothing either. `.git/config` can turn the repo into a partial clone, whose missing objects git
   downloads on demand over a transport that same config chooses, such as an `ssh` command of its
